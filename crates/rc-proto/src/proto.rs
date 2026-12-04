@@ -341,10 +341,9 @@ impl VdisplayHello {
         w.str(&self.last_display_id).u8(self.read_only as u8);
         if self.legacy_plus {
             w.u8(self.auto_privacy as u8).u8(self.lock_on_disconnect as u8);
-        } else if self.lock_on_disconnect {
-            w.u8(self.auto_privacy as u8).u8(0).u8(1);
-        } else if self.auto_privacy {
-            w.u8(1);
+        } else {
+            let lock = self.lock_on_disconnect as u8;
+            w.u8(self.auto_privacy as u8).u8(lock).u8(lock);
         }
     }
 
@@ -1229,16 +1228,28 @@ mod tests {
             (&[1][..], true, false, false),
             (&[1, 0][..], true, false, true),
             (&[0, 1][..], false, true, true),
+            (&[0, 0, 0][..], false, false, false),
             (&[0, 0, 1][..], false, true, false),
+            (&[0, 1, 1][..], false, true, false),
         ] {
             let vdisplay = VdisplayHello { auto_privacy, lock_on_disconnect, legacy_plus, ..Default::default() };
             let mut encoded = W(Vec::new());
-            VdisplayHello::default().write(&mut encoded);
+            let mut prefix = W(Vec::new());
+            VdisplayHello::default().write(&mut prefix);
+            encoded.0.extend_from_slice(&prefix.0[..prefix.0.len() - 3]);
             encoded.0.extend_from_slice(tail);
             assert_eq!(VdisplayHello::read(&mut R(&encoded.0)).unwrap(), vdisplay);
+        }
+    }
+
+    #[test]
+    fn current_display_hello_supplies_both_privacy_flags_to_old_plus() {
+        for (auto_privacy, lock_on_disconnect) in [(false, false), (true, false), (false, true), (true, true)] {
+            let vdisplay = VdisplayHello { auto_privacy, lock_on_disconnect, ..Default::default() };
             let mut actual = W(Vec::new());
             vdisplay.write(&mut actual);
-            assert_eq!(actual.0, encoded.0);
+            assert!(actual.0.ends_with(&[auto_privacy as u8, lock_on_disconnect as u8, lock_on_disconnect as u8]));
+            assert_eq!(VdisplayHello::read(&mut R(&actual.0)).unwrap(), vdisplay);
         }
     }
 

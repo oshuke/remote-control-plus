@@ -636,10 +636,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 _ui.value.lockOnDisconnectEnabled,
             )
             if (err.isEmpty()) {
-                RcNative.nativeSetSessionSecurity(
-                    _ui.value.privacyScreenEnabled,
-                    _ui.value.lockOnDisconnectEnabled,
-                )
                 // A reconnect starts a fresh host session: re-assert the cursor
                 // mode so Peripheral keeps the real Windows pointer.
                 cursorModeSent = null

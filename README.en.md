@@ -25,22 +25,26 @@
 
 ## Upstream and Credits
 
-Remote Control Plus is an independent derivative of Remote Control. Thanks to Peteroooooooo and all upstream contributors for the remote desktop, P2P transport, self-hosted relay, virtual displays, and cross-device control that Plus builds on. This project retains the upstream Git history and AGPL-3.0 license. [Upstream repository](https://github.com/Peteroooooooo/remote-control) · [License](LICENSE)
+**Remote Control Plus is a personal-use fork.** I’ve tuned it for my own Android tablet, external keyboard and mouse, and Windows PCs. Keyboard handling, virtual displays, and lock-screen behavior can vary by device. Choose the version that fits your setup. For everyday remote control, I recommend starting with the original. [Upstream repository](https://github.com/Peteroooooooo/remote-control) · [Upstream downloads](https://github.com/Peteroooooooo/remote-control/releases/latest)
+
+Thanks to Peteroooooooo and all upstream contributors for the remote desktop, P2P transport, self-hosted relay, virtual displays, and cross-device control that Plus builds on. This project retains the upstream Git history and AGPL-3.0 license. [License](LICENSE)
 
 Thanks to Leonhart999 for the iOS and iPadOS client and the SLAM & AutoNav console plugin included here from upstream. The iOS client is in testing and requires signing before installation. [iOS build guide](apps/rc-ios/README.md) · [Console plugin](robot_console_plugin/README.md)
 
 ## What Plus Adds and Changes
 
-This version follows [upstream v1.0.5](https://github.com/Peteroooooooo/remote-control/releases/tag/v1.0.5), including Windows software decoding fallback, privacy display restoration on disconnect, and per-device lock-on-disconnect preferences. Privacy controls follow the upstream **My Devices** permission. Upgrade the host before the controller.
+The current base is Remote Control `v1.0.5`. The table covers the cumulative Plus changes. The first-release notes also list the upstream additions and what to test on each device. [Upstream v1.0.5](https://github.com/Peteroooooooo/remote-control/releases/tag/v1.0.5) · [Full first-release notes (Chinese)](CHANGELOG.md#105--plus-首发)
 
 | Area | Changes |
 | --- | --- |
-| Android home and sessions | Larger device cards with screen previews for online devices, a connect button, and running-app icons. A narrower exit dialog, temporary leave, and an option to lock Windows on disconnect. |
-| Physical mouse and keyboard | Fullscreen uses Android's native mouse speed with a Windows cursor image. Clicks, scrolling, and drags map to the streamed viewport, and the idle cursor returns to an arrow. Peripheral detection switches input mode and hides the touch wheel. Windows-key forwarding supports an optional Android accessibility key filter, subject to device behavior. |
-| Touch and orientation | Hold and move for a left-button drag. Hold without moving for a right-click. The orientation policy follows the current app screen. |
-| Windows displays and content scaling | Session virtual displays can match the controller's aspect ratio. Plus improves transitions between the privacy screen and mirrored display, restores display settings when the session ends, and adds host-side content scaling. Display behavior depends on the Windows host, virtual display driver, and monitor layout. |
-| Fingerprint-assisted unlock (experimental) | Opt in per device to store a Windows password encrypted with Android Keystore. When a remote lock screen is detected, fingerprint verification can authorize the connected session to enter that password. Winlogon compatibility needs testing on the target host. |
-| Independent app identity | Windows uses `remote-control-plus.exe` and Android uses `com.rc.android.plus`, with separate installation and configuration from the upstream app. |
+| Android home | Larger device cards with a centered connect button, device menu, full-screen previews, and running-app icons. Previews can keep updating during temporary leave and reflect the active desktop or the lock screen. The last available preview is used when there is no active session. |
+| Android sessions | A width-limited exit dialog, immediate disconnect, or temporary leave that keeps the session open for up to five minutes. Lock on disconnect can be set per PC. |
+| Physical mouse | Uses Android's native pointer speed and acceleration in fullscreen with Windows cursor artwork. Buttons, wheel, and drag input map to the current video viewport. The idle cursor returns to an arrow. |
+| Keyboard and touch | Detects an external keyboard, mouse, or trackpad. Direct Touch is the default without peripherals, and the floating control wheel is hidden when a mouse is present. Peripheral mode keeps the same touch gestures, including hold-and-drag for left-button drag and stationary hold for right-click. Win-key forwarding has an optional Android accessibility key filter and depends on the device. |
+| Orientation and content scaling | Home follows device orientation, while the PC Hub and fullscreen prefer landscape. Host rendering and Windows display scaling resize text and UI while preserving the video viewport. |
+| Windows displays and privacy | Session virtual displays can match the controller's aspect ratio. Privacy mode turns off the physical outputs. With privacy off, Plus tries to mirror the desktop onto the virtual output while restoring the physical displays. Disconnect restores the layout. Privacy controls require **My Devices** permission and a compatible virtual display driver. |
+| Fingerprint-assisted unlock (experimental) | Set or remove a Windows password per PC. After fingerprint verification, Android Keystore protects the stored password. When a remote lock screen is detected, fingerprint verification can authorize the connected session to enter it. This depends on the host's lock-screen input permissions and service mode. |
+| Separate app identity and updates | Windows is distributed as the portable `remote-control-plus.exe` with its own data directory, service and firewall rule. Android uses `com.rc.android.plus` and separate signing. Device and relay settings are stored separately, and Plus checks its own GitHub releases for updates. |
 
 Build the Windows executable with `cargo build --release --locked -p remote-control --bin remote-control-plus`. Building Android requires generating the JNI library with Rust and the Android NDK before packaging with Gradle. [Windows and Android build commands and tool versions](.github/workflows/release.yml)
 
@@ -232,5 +236,5 @@ remote-control set revoke <old-controller-id>
 
 ## Updating & License
 
-- Check **Settings → Check for Updates** or run `remote-control update` whenever you want to upgrade (GitHub + CNB mirrors), with zero background popups. **On major releases, update all Windows PCs, Android devices, and self-hosted relays together.**
+- Open **Settings → Check for Updates** or run `remote-control-plus.exe update` to check the Plus GitHub releases. **On major releases, check compatibility across Windows PCs, Android devices, and self-hosted relays.**
 - Licensed under AGPL-3.0, see [LICENSE](LICENSE).

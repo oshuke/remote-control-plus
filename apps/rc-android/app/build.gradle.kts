@@ -43,10 +43,7 @@ val appVersionCode = appVersionName.substringBefore('-').split('.')
 // Where the Plus app looks for its separate release manifest `latest-plus.json` (comma-separated, tried in
 // order; the PC updater reads the same files). RC_UPDATE_URL overrides it for local tests.
 val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
-    ?: listOf(
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest-plus.json",
-        "https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest-plus.json",
-    ).joinToString(",")
+    ?: "https://github.com/oshuke/remote-control-plus/releases/latest/download/latest-plus.json"
 
 android {
     namespace = "com.rc.android"

@@ -25,22 +25,26 @@
 
 ## 原版与致谢
 
-Remote Control Plus 是基于 Remote Control 的独立衍生版本。感谢 Peteroooooooo 和所有上游贡献者提供远程桌面、P2P 连接、自建中转、虚拟显示与跨设备控制的基础。项目保留上游 Git 历史与 AGPL-3.0 许可证。[原版仓库](https://github.com/Peteroooooooo/remote-control) · [许可证](LICENSE)
+**Remote Control Plus 是面向自用设备的修改版。** 我主要针对自己使用的 Android 平板、外接键鼠和 Windows 电脑优化。不同设备的键盘事件、虚拟显示驱动和锁屏行为可能有差异。请按自己的设备和使用场景选择，常规远控优先推荐原版。[原版仓库](https://github.com/Peteroooooooo/remote-control) · [原版下载](https://github.com/Peteroooooooo/remote-control/releases/latest)
+
+感谢 Peteroooooooo 和所有上游贡献者提供远程桌面、P2P 连接、自建中转、虚拟显示与跨设备控制的基础。项目沿用上游 Git 历史和 AGPL-3.0 许可证。[许可证](LICENSE)
 
 感谢 Leonhart999 贡献 iOS / iPadOS 客户端与 SLAM & AutoNav 控制台插件。本仓库同步收录这些上游组件。iOS 目前是测试版，需自行签名安装。[iOS 构建说明](apps/rc-ios/README.md) · [控制台插件](robot_console_plugin/README.md)
 
 ## Plus 的改动与新增功能
 
-当前基线为 [上游 v1.0.5](https://github.com/Peteroooooooo/remote-control/releases/tag/v1.0.5)。本次同步包含 Windows 解码故障时回退软件解码、隐私屏断开后恢复显示和按设备设置断开锁屏。隐私屏权限沿用上游规则，仅对被控端标记为「我的设备」的主控设备开放。建议先升级被控端，再升级主控端。
+当前基线为 Remote Control `v1.0.5`。以下是 Plus 累积功能，首发说明还列出了这次同步的上游功能和双端测试重点。[上游 v1.0.5](https://github.com/Peteroooooooo/remote-control/releases/tag/v1.0.5) · [首发完整更新说明](CHANGELOG.md#105--plus-首发)
 
 | 范围 | 改动 |
 | --- | --- |
-| Android 首页与会话 | 加大设备卡片，提供在线设备画面预览、连接按钮和运行应用图标。缩窄退出确认弹窗，加入临时离开和断开自动锁屏选项。 |
-| 实体鼠标与外接键盘 | 全屏采用 Android 原生指针速度，使用 Windows 光标图样。点击、滚动与拖动时按视频画面同步坐标，空闲时显示箭头。识别外设后自动切换输入模式并隐藏触屏圆盘。支持 Windows 键转发与可选的 Android 无障碍按键过滤，效果取决于设备系统。 |
-| 触屏与显示方向 | 长按后移动执行左键拖动，长按不移动执行右键。加入按页面切换屏幕方向的策略。 |
-| Windows 显示与内容缩放 | 增加按主控设备比例创建会话虚拟屏的选项，完善隐私屏与镜像显示间的切换、会话结束时的显示恢复及主机端内容缩放。显示行为取决于 Windows、虚拟显示驱动和实际显示拓扑。 |
-| 指纹辅助解锁（实验） | 可针对设备选择保存 Windows 解锁密码，以 Android Keystore 加密存储。远控识别到 Windows 锁屏后可请求指纹验证，由已授权的会话输入密码。需在目标主机上验证 Winlogon 兼容性。 |
-| 独立应用身份 | Windows 可执行文件使用 `remote-control-plus.exe`，Android 包名使用 `com.rc.android.plus`，与原版应用分开安装和保存配置。 |
+| Android 首页 | 加大设备卡片，居中放置连接按钮，保留设备菜单。会话提供整屏预览和运行应用图标，临时离开期间能继续更新当前桌面或锁屏画面。无会话时使用可用的最近画面。 |
+| Android 会话 | 退出确认弹窗限宽。可立即断开，或返回首页并保留会话最多 5 分钟。断开后锁定 Windows 可按设备设置。 |
+| 实体鼠标 | 全屏沿用 Android 系统的指针速度和加速，显示 Windows 光标图样。左键、右键、中键、侧键、滚轮和拖动按当前视频缩放及位置映射到 Windows。光标默认和闲置时显示箭头。 |
+| 外接键盘与触屏 | 自动检测外接键盘、鼠标和触控板，无外设默认直触并隐藏外设模式入口，有鼠标时隐藏触屏功能圆盘。外设模式保留直触手势，长按移动执行左键拖动，长按不移动执行右键。支持 Win 键转发和可选的 Android 无障碍按键过滤，受系统与厂商限制。 |
+| 显示方向与内容缩放 | 首页跟随设备方向，导播台和全屏倾向横屏。内容缩放保持手机端显示区域，通过主机渲染尺寸与 Windows 显示缩放调整文字和界面大小。 |
+| Windows 虚拟屏与隐私屏 | 使用匹配主控设备比例的会话虚拟屏。隐私开启时关闭实体输出，隐私关闭时尝试恢复实体输出并把桌面镜像到虚拟屏，断开时恢复显示布局。需安装兼容的虚拟显示驱动，仅对被控端标记为「我的设备」的主控端开放隐私操作。 |
+| 指纹辅助解锁（实验） | 可在设备菜单填写或删除 Windows 解锁密码。设置时经指纹验证后用 Android Keystore 加密保存。检测到会话处于 Windows 锁屏时，经指纹验证后可由已授权的远控会话输入密码。依赖目标 Windows 的锁屏输入权限及服务模式。 |
+| 独立应用身份与更新 | Windows 使用 `remote-control-plus.exe` 便携版和独立的数据目录、服务及防火墙规则。Android 使用 `com.rc.android.plus` 和独立签名。设备及自建中转配置分别保存，Plus 从自己的 GitHub 发布页检查更新。 |
 
 从源码构建时，Windows 使用 `cargo build --release --locked -p remote-control --bin remote-control-plus`。Android 先使用 Rust 与 Android NDK 构建 JNI 库，再用 Gradle 打包，具体命令与工具版本见构建工作流。[Windows 和 Android 构建流程](.github/workflows/release.yml)
 
@@ -236,5 +240,5 @@ remote-control set revoke <旧运维机ID>
 
 ## 更新与许可
 
-- 在 **「设置 → 检查更新」** 或运行 `remote-control update` 手动升级（GitHub + CNB 源），平时零打扰。**大版本更新请确保电脑端、Android 端与自建中转同时升级**。
+- Plus `1.0.5` 首发请从 GitHub Release 手动下载安装。**大版本更新请一起检查电脑端、Android 端和自建中转的版本兼容性**。[Plus 下载](https://github.com/oshuke/remote-control-plus/releases/latest)
 - AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[LINUX DO](https://linux.do)。

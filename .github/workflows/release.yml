@@ -133,7 +133,7 @@ jobs:
           APK_PATH: dist/remote-control-plus.apk
           OUT_MANIFEST: dist/latest-plus.json
           GITHUB_REPO: ${{ github.repository }}
-          CNB_REPO: peteroooooooo/remote-control
+          CNB_REPO: ${{ vars.PLUS_CNB_REPO }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: node .github/scripts/publish-release.mjs --manifest
 
@@ -152,6 +152,6 @@ jobs:
           EXE_PATH: dist/remote-control-plus.exe
           APK_PATH: dist/remote-control-plus.apk
           OUT_MANIFEST: dist/latest-plus.json
-          CNB_REPO: peteroooooooo/remote-control
+          CNB_REPO: ${{ vars.PLUS_CNB_REPO }}
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: node .github/scripts/publish-release.mjs --sync-cnb

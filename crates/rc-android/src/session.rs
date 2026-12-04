@@ -137,6 +137,77 @@ struct SessionViewState {
     watch_windows: u8,
 }
 
+struct HostSecurity {
+    modern: Option<bool>,
+    privacy_screen: bool,
+    lock_on_disconnect: bool,
+    pending_privacy: bool,
+    pending_lock: bool,
+}
+
+impl HostSecurity {
+    fn from_hello(hello: &VdisplayHello) -> Self {
+        Self {
+            modern: None,
+            privacy_screen: hello.auto_privacy,
+            lock_on_disconnect: hello.lock_on_disconnect,
+            pending_privacy: false,
+            pending_lock: false,
+        }
+    }
+
+    fn send(&mut self, msg: Msg, out: &mpsc::UnboundedSender<Msg>) {
+        match &msg {
+            Msg::SessionSecurity { privacy_screen, lock_on_disconnect } => {
+                self.privacy_screen = *privacy_screen;
+                self.lock_on_disconnect = *lock_on_disconnect;
+                self.pending_privacy = true;
+                self.pending_lock = true;
+            }
+            Msg::SetPrivacyScreen { on } => {
+                self.privacy_screen = *on;
+                self.pending_privacy = true;
+            }
+            Msg::SetLockOnDisconnect { on } => {
+                self.lock_on_disconnect = *on;
+                self.pending_lock = true;
+            }
+            _ => {
+                let _ = out.send(msg);
+                return;
+            }
+        }
+        self.flush(out);
+    }
+
+    fn observe(&mut self, modern: bool, privacy: Option<bool>, out: &mpsc::UnboundedSender<Msg>) {
+        self.modern = Some(modern);
+        if !self.pending_privacy && let Some(on) = privacy {
+            self.privacy_screen = on;
+        }
+        self.flush(out);
+    }
+
+    fn flush(&mut self, out: &mpsc::UnboundedSender<Msg>) {
+        let Some(modern) = self.modern else { return };
+        let lock = std::mem::take(&mut self.pending_lock);
+        let privacy = std::mem::take(&mut self.pending_privacy);
+        if modern {
+            if lock {
+                let _ = out.send(Msg::SetLockOnDisconnect { on: self.lock_on_disconnect });
+            }
+            if privacy {
+                let _ = out.send(Msg::SetPrivacyScreen { on: self.privacy_screen });
+            }
+        } else if lock || privacy {
+            let _ = out.send(Msg::SessionSecurity {
+                privacy_screen: self.privacy_screen,
+                lock_on_disconnect: self.lock_on_disconnect,
+            });
+        }
+    }
+}
+
 /// The computer's direct addresses, the own relays and the computer's relays,
 /// read again at each dial (they change with the network).
 pub type PeerCandidates = Arc<dyn Fn() -> (Vec<SocketAddr>, Vec<RelayUrl>, Vec<RelayUrl>) + Send + Sync>;
@@ -1046,6 +1117,7 @@ async fn run_session(
         &audio_tx,
         &peer.away,
     );
+    let mut host_security = HostSecurity::from_hello(&(peer.vdisplay.build_hello)());
     let mut connected_notified = false;
     let mut fast_rtt = net_util::FastRtt::default();
     let mut last_fps: i32 = 0;
@@ -1085,7 +1157,7 @@ async fn run_session(
         let mut fresh = None;
         match ev {
             LoopEvent::Outbound(Some(msg)) => {
-                let _ = tasks.out_tx.send(msg);
+                host_security.send(msg, &tasks.out_tx);
             }
             LoopEvent::Outbound(None) => break,
             LoopEvent::SwitchRoute(None) => break,
@@ -1202,6 +1274,9 @@ async fn run_session(
                     }
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    if host_security.modern.is_none() {
+                        host_security.observe(false, None, &tasks.out_tx);
+                    }
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -1326,9 +1401,11 @@ async fn run_session(
                     cb.on_vdisplay_error(token, &message);
                 }
                 Msg::PrivacyScreenState { on, error, allowed } => {
+                    host_security.observe(true, Some(on), &tasks.out_tx);
                     cb.on_privacy_screen_state(token, on, &error, allowed);
                 }
                 Msg::LegacyPlusPrivacyState { on, error } => {
+                    host_security.observe(false, Some(on), &tasks.out_tx);
                     cb.on_privacy_screen_state(token, on, &error, false);
                 }
                 Msg::SessionSecurityResult { message, .. } => {
@@ -1407,7 +1484,8 @@ async fn run_session(
         last_emitted_rtt = 0;
         peer.audio.runtime.request_reset();
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away);
-        flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
+        host_security.modern = None;
+        flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token, &mut host_security);
         last_heard = tokio::time::Instant::now();
         live = false;
         consent = false;
@@ -1436,6 +1514,7 @@ fn flush_takeover_ctrl(
     out_tx: &mpsc::UnboundedSender<Msg>,
     cb: &Arc<dyn Callback>,
     token: u64,
+    host_security: &mut HostSecurity,
 ) {
     let mut dropped_vdisplay_op = false;
     let mut dropped_driver_install = false;
@@ -1478,9 +1557,7 @@ fn flush_takeover_ctrl(
             }
             Msg::RequestKeyframe => resync_keyframe = true,
             Msg::Throttle { .. } => {}
-            other => {
-                let _ = out_tx.send(other);
-            }
+            other => host_security.send(other, out_tx),
         }
     }
 
@@ -1766,6 +1843,24 @@ fn send_probe_result(
 mod tests {
     use super::*;
 
+    #[test]
+    fn security_updates_wait_for_host_dialect_and_keep_legacy_frame_complete() {
+        let (out, mut messages) = mpsc::unbounded_channel();
+        let mut security = HostSecurity::from_hello(&VdisplayHello::default());
+        security.send(Msg::SetLockOnDisconnect { on: true }, &out);
+        assert!(messages.try_recv().is_err());
+        security.observe(false, Some(false), &out);
+        assert_eq!(&messages.try_recv().unwrap().encode()[4..], &[85, 0, 1]);
+
+        security.modern = None;
+        security.send(Msg::SessionSecurity { privacy_screen: true, lock_on_disconnect: false }, &out);
+        assert!(messages.try_recv().is_err());
+        security.observe(true, Some(false), &out);
+        assert_eq!(&messages.try_recv().unwrap().encode()[4..], &[87, 0]);
+        assert_eq!(&messages.try_recv().unwrap().encode()[4..], &[85, 1]);
+        assert!(messages.try_recv().is_err());
+    }
+
     fn app_close(code: u32) -> ConnectionError {
         ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: code.into(),
@@ -2049,7 +2144,8 @@ mod tests {
             driver_statuses: Mutex::new(Vec::new()),
         });
         let cb: Arc<dyn Callback> = rec.clone();
-        flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
+        let mut host_security = HostSecurity::from_hello(&VdisplayHello::default());
+        flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99, &mut host_security);
 
         let mut sent = Vec::new();
         while let Ok(m) = out_rx.try_recv() {

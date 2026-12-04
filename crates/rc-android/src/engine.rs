@@ -1344,8 +1344,7 @@ impl Engine {
 
     pub fn set_session_security(&self, privacy_screen: bool, lock_on_disconnect: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::SetLockOnDisconnect { on: lock_on_disconnect });
-            s.send(Msg::SetPrivacyScreen { on: privacy_screen });
+            s.send(Msg::SessionSecurity { privacy_screen, lock_on_disconnect });
         }
     }
 
