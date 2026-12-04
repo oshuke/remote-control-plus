@@ -1149,19 +1149,14 @@ impl Engine {
         let vdisplay = VdisplayHook {
             build_hello: Arc::new(move || {
                 let pref = inner_hello.store.lock().unwrap().vdisplay_pref(&target_hello);
-                let auto_mode = if privacy_screen {
-                    3
-                } else if !pref.has_auto {
+                let auto_privacy = privacy_screen || pref.auto_privacy;
+                let auto_mode = if !pref.has_auto {
                     0
                 } else if pref.auto_mode {
                     1
                 } else {
                     2
                 };
-                // If privacy screen was enabled earlier, it already owns a
-                // virtual display with the correct landscape aspect. Do not send
-                // a second auto spec here: host startup interprets it as a
-                // request to create another display and can flip the topology.
                 VdisplayHello {
                     auto_spec: requested_auto_spec,
                     auto_mode,
@@ -1173,8 +1168,9 @@ impl Engine {
                     },
                     last_display_id: pref.last_display_id,
                     read_only: false,
-                    privacy_screen,
-                    lock_on_disconnect,
+                    auto_privacy,
+                    lock_on_disconnect: pref.lock_on_disconnect.unwrap_or(lock_on_disconnect),
+                    ..Default::default()
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
@@ -1348,10 +1344,8 @@ impl Engine {
 
     pub fn set_session_security(&self, privacy_screen: bool, lock_on_disconnect: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::SessionSecurity {
-                privacy_screen,
-                lock_on_disconnect,
-            });
+            s.send(Msg::SetLockOnDisconnect { on: lock_on_disconnect });
+            s.send(Msg::SetPrivacyScreen { on: privacy_screen });
         }
     }
 
@@ -1783,6 +1777,58 @@ impl Engine {
     pub fn set_cursor_mode(&self, host: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::CursorMode { host });
+        }
+    }
+
+    pub fn set_auto_privacy(&self, id_hex: &str, on: bool) {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
+            return;
+        };
+        let target_str = target.to_string();
+        let pref = self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .save_vdisplay_pref(&target_str, |p| {
+                p.auto_privacy = on;
+            });
+        let token = self.inner.session.lock().unwrap().as_ref().map(|s| s.token).unwrap_or(0);
+        if let Ok(json) = serde_json::to_string(&pref) {
+            self.inner.cb.on_vdisplay_pref(token, &json);
+        }
+    }
+
+    pub fn set_lock_on_disconnect(&self, id_hex: &str, on: bool) {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
+            return;
+        };
+        let target_str = target.to_string();
+        let pref = self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .save_vdisplay_pref(&target_str, |p| {
+                p.lock_on_disconnect = Some(on);
+            });
+        let token = {
+            let guard = self.inner.session.lock().unwrap();
+            if let Some(s) = guard.as_ref() {
+                s.send(Msg::SetLockOnDisconnect { on });
+                s.token
+            } else {
+                0
+            }
+        };
+        if let Ok(json) = serde_json::to_string(&pref) {
+            self.inner.cb.on_vdisplay_pref(token, &json);
+        }
+    }
+
+    pub fn send_lock_on_disconnect(&self, on: bool) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetLockOnDisconnect { on });
         }
     }
 
@@ -2701,6 +2747,7 @@ async fn next_hi(
             event,
             platform,
             form,
+            ..
         } => Ok(Some(((name, home, token, event, platform, form), send))),
         _ => Err(anyhow!("unexpected meet message")),
     }
@@ -3017,6 +3064,7 @@ fn on_hi(
             event: EVENT_NONE,
             platform: PLATFORM_ANDROID,
             form: my_form,
+            version: env!("CARGO_PKG_VERSION").into(),
         };
     }
 
@@ -3120,6 +3168,7 @@ fn on_hi(
         event: mine,
         platform: PLATFORM_ANDROID,
         form: my_form,
+        version: env!("CARGO_PKG_VERSION").into(),
     }
 }
 
@@ -3276,6 +3325,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             event,
             platform: PLATFORM_ANDROID,
             form: inner.self_form.load(Ordering::Relaxed),
+            version: env!("CARGO_PKG_VERSION").into(),
         };
 
         match meet_ask(&conn, &hi).await {
@@ -3285,6 +3335,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 event: reply_ev,
                 platform,
                 form,
+                ..
             }) => {
                 if event == EVENT_FORGET {
                     {

@@ -3,15 +3,11 @@
   <h1>Remote Control Plus</h1>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
-  <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent cross-device control tool</strong></p>
-  <p>
-    Built with Rust &amp; iroh. No accounts, native frosted-glass UI;<br />
-    144 fps / 4:4:4 / SudoVDA virtual displays &amp; privacy screen, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
-    Direct P2P first, tuned for packet loss on weak networks; when hole-punching fails, <strong>self-hosted relay only (no free public relay)</strong>.
-  </p>
+  <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent control tool</strong></p>
+  <p>Rust &amp; iroh · No accounts · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Self-hosted relay only</p>
   <p>
     <a href="https://github.com/oshuke/remote-control-plus/releases"><strong>Plus releases</strong></a> ·
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Upstream releases</strong></a> ·
@@ -35,6 +31,8 @@ Thanks to Leonhart999 for the iOS and iPadOS client and the SLAM & AutoNav conso
 
 ## What Plus Adds and Changes
 
+This version follows [upstream v1.0.5](https://github.com/Peteroooooooo/remote-control/releases/tag/v1.0.5), including Windows software decoding fallback, privacy display restoration on disconnect, and per-device lock-on-disconnect preferences. Privacy controls follow the upstream **My Devices** permission. Upgrade the host before the controller.
+
 | Area | Changes |
 | --- | --- |
 | Android home and sessions | Larger device cards with screen previews for online devices, a connect button, and running-app icons. A narrower exit dialog, temporary leave, and an option to lock Windows on disconnect. |
@@ -55,9 +53,9 @@ Build the Windows executable with `cargo build --release --locked -p remote-cont
 
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex call `devices`, `shell`, `exec`, and `cp` across your Windows PCs, reusing lobby connections and permissions.
 - **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
-- **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session. If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
-- **Android PC Hub (~7.5 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports magnetic/USB/Bluetooth keyboards and mice, Win-key and shortcut passthrough, **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and a device-aspect privacy virtual display. See [Android Guide](docs/guides/android.en.md).
-- **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light & Dark themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
+- **Privacy Screen**: Available to **My Devices** with optional per-PC auto-enable. A clean disconnect locks Windows before restoring physical displays. A network outage allows time to reconnect.
+- **Android PC Hub**: Liquid Glass hub, Dock, display switcher, external mouse and keyboard support, Win-key passthrough, touch and trackpad gestures, and a privacy virtual display sized for the controller. See the [Android guide](docs/guides/android.en.md).
+- **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light, Dark, and custom ambient themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
 - **Weak-Network Resilience & Multi-Relay Failover**: Built on QUIC with floored BBRv3 congestion control plus FEC and fast retransmission for steadier streams over mobile hotspots and cross-border links; self-hosted `rc-relay` adds a UDP fast path and fast multi-relay failover.
 - **End-to-End Encrypted + Built-in Doctor**: QUIC TLS with local Ed25519 keys everywhere; built-in **Network Diagnostics** (`remote-control doctor`) inspects IPv6, NAT, firewall, and relays in one click.
 
@@ -75,14 +73,14 @@ Build the Windows executable with `cargo build --release --locked -p remote-cont
 | **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
 | **Connection & Relay** | P2P first · **Self-hosted `rc-relay` only (no free relay)** | P2P first · free public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
 | **Transport & Weak Net** | **QUIC + dynamic FEC / congestion control + UDP relay** | TCP / KCP / WebRTC, no FEC (`hbbr` TCP-only) | Raw UDP + fixed FEC (no congestion control, LAN-focused) | Proprietary | Proprietary |
-| **Platforms** | Windows 10/11 + Android 10+ (controller only) | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
+| **Platforms** | Windows 10/11 + Android 10+ / iOS 16+ (beta, controller only) | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
 
 ---
 
 ## Current Limitations
 
-- **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile only supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no iOS / iPadOS app.
-- **No free public relay**: Public iroh nodes only exchange hole-punching addresses and never forward video or input. If both sides sit behind symmetric NAT or block all UDP, **you must self-host `rc-relay`**.
+- **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile officially supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no official iOS / iPadOS release (a sideload-only test build is maintained on the `ios` branch).
+- **Basic hole-punching only, no free public relay**: Built-in `iroh` NAT traversal is kept intentionally lightweight, and public nodes only exchange addresses without forwarding media. On restrictive networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if it still cannot punch through, **self-host `rc-relay`**.
 - **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
 - **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no Wake-on-LAN.
 
@@ -94,9 +92,13 @@ Build the Windows executable with `cargo build --release --locked -p remote-cont
 | --- | --- |
 | Same LAN / Wi-Fi | Direct LAN (1–5 ms) |
 | Both IPv6 / Either public IP / Home broadband | Direct / NAT hole-punching |
-| EasyTier / Tailscale / virtual LAN | Direct over virtual adapter |
-| Strict symmetric NAT on both sides | **Self-hosted relay required** (no free public relay) |
+| [EasyTier](https://github.com/EasyTier/EasyTier) / Tailscale / virtual LAN | Direct over virtual adapter |
+| Strict symmetric NAT on both sides | **Try EasyTier first; self-host relay if still blocked** |
 | Firewall blocks all UDP | **Self-hosted relay required** (auto TCP fallback) |
+
+> [!TIP]
+> **Recommended order for complex networks: Built-in P2P → [EasyTier](https://github.com/EasyTier/EasyTier) → Self-hosted Relay**
+> To keep Remote Control clean and lightweight, it only bundles **basic NAT hole-punching** via `iroh` rather than a full mesh VPN stack. If direct connection fails on a restrictive network, **try the open-source [EasyTier](https://github.com/EasyTier/EasyTier) first** (once linked, Remote Control connects directly over the virtual adapter); if even EasyTier cannot punch through, deploy a self-hosted `rc-relay`.
 
 - **Public nodes never relay traffic — private relay must be self-hosted**: Default public iroh nodes only exchange addresses for hole-punching (can be disabled in Settings) and never touch video or input. When P2P fails, **there is no free public media relay — you must run `rc-relay` yourself**.
 - **Built for weak & cross-border links**: Everything runs over QUIC to avoid TCP head-of-line blocking, using floored BBRv3 (prevents rate collapse on a still desktop) and active probing to distinguish random packet loss from real congestion. Under hotspot or cross-border loss, it raises video Reed-Solomon FEC and audio RED redundancy instead of blindly tanking bitrate, and drops stale frames rather than queueing latency.
@@ -115,11 +117,11 @@ Download `remote-control-plus.exe` (portable, no installation). It uses a separa
 - **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
 - **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
-- **Privacy Screen**: Toggle it in one click from the **Displays** menu in the desktop toolbar or Android menu (requires the SudoVDA virtual display driver). Turning it on blanks the host's physical monitors and blocks local mouse/keyboard input while you keep working normally, then restores the screens and desktop icon positions when you turn it off. If you disconnect unexpectedly and don't reconnect within 12 seconds, the host locks Windows first before bringing the monitors back—and even after a crash or reboot, displays come back automatically.
+- **Privacy Screen**: Available to **My Devices** and requires the SudoVDA virtual display driver. Toggle it from the Windows toolbar or Android session menu, or enable it automatically per PC.
 
 ### 2. Control a PC from Your Phone / Tablet
 
-Install `remote-control-plus.apk` (Android 10+, arm64). Its distinct package name and Android signing key let it coexist with the original app. LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code / pick a QR image from your gallery** (long-press **+** for direct scan).
+Install `remote-control-plus.apk` (Android 10+, arm64). It can coexist with the original app thanks to its separate package name and signing key. LAN PCs appear automatically. Across networks, tap **+** to paste a connection code, scan a QR code offline, or pick an image from your gallery.
 
 - Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad, Direct-Touch and Peripheral modes** with two-finger scroll and stylus support; attaching a magnetic keyboard, Bluetooth keyboard/mouse or USB mouse switches to Peripheral mode automatically — see the [Android Guide](docs/guides/android.en.md) for all gestures.
 

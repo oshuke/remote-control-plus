@@ -3,15 +3,11 @@
   <h1>Remote Control Plus</h1>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>单 exe、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具</strong></p>
-  <p>
-    基于 Rust &amp; iroh，免账号、原生毛玻璃界面；<br />
-    支持 144 fps / 4:4:4 / SudoVDA 虚拟屏与隐私屏、Android 导播台（触控板 / 直触双模式），以及 <strong>Claude Code / Codex</strong> 跨设备执行命令与传文件。<br />
-    直连优先，弱网针对丢包做过专门优化；打洞不通时<strong>仅支持自建中转（无免费公共中转）</strong>。
-  </p>
+  <p>基于 Rust &amp; iroh · 免账号 · 144 fps / 4:4:4 · 虚拟屏与隐私屏 · 仅自建中转</p>
   <p>
     <a href="https://github.com/oshuke/remote-control-plus/releases"><strong>Plus 发布页</strong></a> ·
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>原版下载</strong></a> ·
@@ -35,6 +31,8 @@ Remote Control Plus 是基于 Remote Control 的独立衍生版本。感谢 Pete
 
 ## Plus 的改动与新增功能
 
+当前基线为 [上游 v1.0.5](https://github.com/Peteroooooooo/remote-control/releases/tag/v1.0.5)。本次同步包含 Windows 解码故障时回退软件解码、隐私屏断开后恢复显示和按设备设置断开锁屏。隐私屏权限沿用上游规则，仅对被控端标记为「我的设备」的主控设备开放。建议先升级被控端，再升级主控端。
+
 | 范围 | 改动 |
 | --- | --- |
 | Android 首页与会话 | 加大设备卡片，提供在线设备画面预览、连接按钮和运行应用图标。缩窄退出确认弹窗，加入临时离开和断开自动锁屏选项。 |
@@ -55,8 +53,9 @@ Remote Control Plus 是基于 Remote Control 的独立衍生版本。感谢 Pete
 
 - **原生 AI Agent 与 CLI**：一键装 Skill，Claude Code / Codex 直接用 `devices` / `shell` / `exec` / `cp` 控其它 Windows，复用大厅连接与权限。
 - **高刷桌面与虚拟屏**：GPU 硬编解码、最高 144 fps、HEVC 4:4:4 文字清晰（Windows 端）、24-bit 无损音频；内置 SudoVDA 虚拟屏驱动（按需一键安装）、多屏单窗口拉取、剪贴板文件/文件夹同步与锁屏 / UAC 控制。
-- **Android 导播台（约 7.5 MB）**：Liquid Glass 导播台 + macOS 风格 Dock + 多屏切换；支持磁吸 / USB / 蓝牙键鼠、Win 键与快捷键透传、触屏与触控板双指滚屏、手写笔和按设备比例创建的隐私虚拟屏，见 [Android 指南](docs/guides/android.md)。
-- **原生毛玻璃，单文件即用**：Windows 11 原生 Acrylic / Mica 深浅主题 + 二维码分享卡；单 `.exe` 约 23 MB，免账号、不弹更新打扰。
+- **隐私屏（防偷看）**：仅「我的设备」可用，支持按电脑设为连接时自动开启。主动断开时先锁屏再恢复实体屏幕，网络中断时会等待重连。
+- **Android 导播台**：Liquid Glass 导播台 + macOS 风格 Dock + 多屏切换，支持外接键鼠、Win 键透传、触屏与触控板手势和按设备比例创建的隐私虚拟屏。见 [Android 指南](docs/guides/android.md)。
+- **原生毛玻璃，单文件即用**：Windows 11 原生 Acrylic / Mica 深浅与自定义氛围主题 + 二维码分享卡；单 `.exe` 约 23 MB，免账号、不弹更新打扰。
 - **弱网抗丢包与自建多中转容灾**：基于 QUIC，结合带码率保底的拥塞控制与 FEC / 重传，移动热点和跨境丢包下更稳；自建 `rc-relay` 支持 UDP 快速通道与多中转故障秒切。
 - **端到端加密与一键排障**：全程 QUIC TLS + 本地 Ed25519 密钥；内置 `网络诊断` / `doctor` 一键排查 IPv6、NAT 与防火墙。
 
@@ -74,16 +73,16 @@ Remote Control Plus 是基于 Remote Control 的独立衍生版本。感谢 Pete
 | **账号与开源** | 免账号 · 开源 | 免账号 · 开源 | 免账号 · 开源 | 需手机号登录 · 闭源 | 需注册 · 闭源 / 免费版有限制 |
 | **连接与中转** | 直连优先 · **仅自建 `rc-relay`（无免费中转）** | 直连优先 · 公共或自建 `hbbs`+`hbbr` | 局域网 / 端口转发 / 组网 | 厂商服务器中转 | 厂商服务器中转 |
 | **传输与弱网** | **QUIC + 动态 FEC / 拥塞控制 + UDP 中转** | TCP / KCP / WebRTC，无 FEC（`hbbr` 仅 TCP） | 裸 UDP + 固定 FEC（无拥塞控制，偏局域网） | 私有协议 | 私有协议 |
-| **平台支持** | 仅 Win 10/11 + Android 10+（仅主控） | **全平台** | **全平台** | **全平台** | **全平台** |
+| **平台支持** | Win 10/11 + Android 10+ / iOS 16+（测试，仅主控） | **全平台** | **全平台** | **全平台** | **全平台** |
 
 ---
 
 ## 目前的局限
 
-- **平台覆盖窄**：桌面端目前只有 **Windows 10/11（x86_64）**，不支持 macOS、Linux 桌面端、Windows ARM64 与网页端（Linux 仅提供中转服务端）；移动端只有 **Android 10+（arm64）且只能控制电脑、不能被控**，无 iOS / iPadOS 版。
-- **没有免费公共中转**：公共节点只交换打洞地址，不转发画面与键鼠；双端对称 NAT 或全封 UDP 导致直连失败时，**必须自己部署 `rc-relay`**。
+- **平台覆盖窄**：桌面端目前只有 **Windows 10/11（x86_64）**，不支持 macOS、Linux 桌面端、Windows ARM64 与网页端（Linux 仅提供中转服务端）；移动端正式版只有 **Android 10+（arm64）且只能控制电脑、不能被控**，无正式 iOS / iPadOS 版（测试版在 `ios` 分支维护，需自签安装）。
+- **仅基础打洞，无免费公共中转**：内置基于 `iroh` 的基础 NAT 打洞，公共节点只交换地址不转发流量；复杂网络直连失败时，建议先试 [EasyTier](https://github.com/EasyTier/EasyTier) 组网打通，仍不通再**自建 `rc-relay` 中转**。
 - **游戏与外设生态弱**：不支持游戏手柄、真 HDR 透传（Host 开 HDR 时会转成 SDR 推流）、AV1 编码与 USB / 打印机重定向；HEVC 4:4:4 目前仅限 Windows 互控且硬件支持时可用。
-- **单向声音与单窗口视图**：只支持被控端声音传到主控端，不支持麦克风回传；同时只允许一台设备控制，单次只允许一台设备控制一块屏幕（不支持多屏分窗平铺），也不支持 Wake-on-LAN。
+- **单向声音与单窗口视图**：只支持被控端声音传到主控端，不支持麦克风回传；同时只允许一台设备控制，单次只在一个窗口里看一块屏幕（不支持多屏分窗平铺），也不支持 Wake-on-LAN（远程开机）。
 
 ---
 
@@ -93,9 +92,13 @@ Remote Control Plus 是基于 Remote Control 的独立衍生版本。感谢 Pete
 | --- | --- |
 | 同一局域网 / Wi-Fi | 局域网直连（1~5 ms） |
 | 两端均有 IPv6 / 任一端有公网 IP / 普通家用宽带 | 直连 / NAT 打洞直连 |
-| EasyTier / Tailscale 等虚拟局域网 | 经虚拟网卡直连 |
-| 双端严格公司 / 校园网（对称 NAT） | **需自建中转**（无免费公共中转） |
+| [EasyTier](https://github.com/EasyTier/EasyTier) / Tailscale 等虚拟局域网 | 经虚拟网卡直连 |
+| 双端严格公司 / 校园网（对称 NAT） | **先试 EasyTier 组网，仍不通再自建中转** |
 | 防火墙屏蔽所有 UDP | **需自建中转**（自动回退 TCP） |
+
+> [!TIP]
+> **复杂网络推荐顺序：内置打洞 → [EasyTier](https://github.com/EasyTier/EasyTier) → 自建中转**
+> 为保持项目轻量化与架构纯净，本工具仅集成基于 `iroh` 的**基础 NAT 打洞**，穿透能力不如专门的组网工具。遇到复杂网络直连失败时，建议**优先使用开源项目 [EasyTier](https://github.com/EasyTier/EasyTier) 尝试打通**（组网后本工具会自动经虚拟网卡直连）；如果连 EasyTier 也打不通，再部署自建中转 `rc-relay`。
 
 - **公共节点绝不转流量，中转只能自建**：默认用 iroh 公共节点交换地址协助打洞（可在设置关闭），画面与键鼠永不走公共节点。打洞不通时**没有免费公共中转可用，必须自建 `rc-relay`**。
 - **弱网与跨境优化**：全链路走 QUIC，避开 TCP 队头阻塞；用带码率保底的 BBRv3 与主动探测区分「随机丢包」和「真实拥塞」，遇到热点、跨境高丢包时优先提高视频 FEC 纠错和音频 RED 冗余保流畅，不盲目降码率；超时旧帧直接丢弃，不攒延迟。
@@ -114,11 +117,11 @@ Remote Control Plus 是基于 Remote Control 的独立衍生版本。感谢 Pete
 - **跨网络**：对方点 **「复制本机连接码」**（或点右侧二维码按钮亮码 / 复制分享图），主控端直接 `Ctrl+V` 粘贴。连接码 1 小时内单次有效。
 - **常用设备**：点 **「记住」** 互加为「信任设备」；在 `···` 菜单设为 **「我的设备」** 后双击免确认直连。
 - **虚拟屏与拉窗**：无屏主机在「设置 → 虚拟屏」或工具栏显示器菜单装驱动并新建虚拟屏；多屏下可在显示器菜单把其它屏幕的窗口一键拉到当前屏。
-- **隐私屏（防偷看）**：在电脑端工具栏或手机端菜单的 **「显示器」** 里一键开关（需先装好 SudoVDA 虚拟屏驱动）。开启后对方屏幕会直接黑屏、本地键鼠暂时失效，只有你自己能看能操作，关掉后画面和桌面图标位置都会原样恢复；要是中途意外断网，12 秒内没重连就会先锁屏再亮回显示器，不用担心桌面被旁人看见，哪怕程序崩了或直接重启，也能自动恢复正常显示。
+- **隐私屏（防偷看）**：仅对 **「我的设备」** 开放，需要 SudoVDA 虚拟屏驱动。在电脑端工具栏或手机端远控菜单里可手动切换，也可按设备设为连接时自动开启。
 
 ### 2. 手机 / 平板控制电脑
 
-安装 `remote-control-plus.apk`（Android 10+，arm64）。它使用独立包名和 Android 签名，与原版可同时安装。同局域网电脑自动出现；跨网络点右上角 **+** 粘贴连接码，或**扫码 / 相册选图识码**（长按 **+** 直接扫码）。
+安装 `remote-control-plus.apk`（Android 10+，arm64）。它使用独立包名和 Android 签名，可与原版并存。局域网电脑自动出现。跨网络可点右上角 **+** 粘贴连接码，或离线扫码、从相册识码。
 
 - 连上先进入**电脑导播台**（实时预览 + 多屏切换 + 运行窗口卡片 + 底部应用 Dock）：单击切前台，再点进全屏；全屏支持**触控板 / 直触 / 外设三模式**、双指滚屏与手写笔，接入磁吸键盘、蓝牙键鼠或 USB 鼠标时自动进入外设模式，详细手势见 [Android 使用指南](docs/guides/android.md)。
 
@@ -186,7 +189,10 @@ volumes:
 
 ### 6. 命令行配置与批量部署
 
+支持通过 `deploy.toml` 配置文件一键装机、远程改配置与远程升级，完整流程见 [批量部署、远程配置与远程升级说明](docs/guides/remote-deploy.md)（设置页里的批量部署面板默认隐藏，执行 `remote-control set fleet on` 即可打开）。
+
 ```powershell
+remote-control deploy --config .\deploy.toml              # 按配置文件一键部署并安装服务
 remote-control set relay rcr1… public off host-only on   # 加入自建中转、关公网辅助、只被控
 remote-control set allow <主控设备ID或连接码>              # 授权主控机免确认连接（可重复多次添加多台运维机）
 remote-control set relay rcr1A… relay rcr1B…             # 多中转自动择优
@@ -206,6 +212,7 @@ remote-control install-service                           # 安装后台服务（
 | `language` | `auto` / `zh` / `en` | 语言 |
 | `boot` / `lock` / `awake` | `on` / `off` | 开机自启 / 锁屏控制 / 接通电源不睡眠（需后台服务） |
 | `host-only` | `on` / `off` | 只被控（仅命令行可开关，隐藏主控入口） |
+| `fleet` | `on` / `off` | 显示 / 隐藏设置页「远程运维与批量部署」及右键「远程配置」 |
 
 把 `部署.bat` 和 `remote-control-plus.exe` 放同一文件夹（需要后台服务时右键「以管理员身份运行」）：
 

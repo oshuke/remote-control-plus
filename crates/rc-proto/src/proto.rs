@@ -327,8 +327,10 @@ pub struct VdisplayHello {
     pub saved_spec: VdisplaySpec,
     pub last_display_id: String,
     pub read_only: bool,
-    pub privacy_screen: bool,
+    /// Controller prefers entering privacy screen automatically on connect (honored only for auto-accept peers).
+    pub auto_privacy: bool,
     pub lock_on_disconnect: bool,
+    pub legacy_plus: bool,
 }
 
 impl VdisplayHello {
@@ -336,21 +338,39 @@ impl VdisplayHello {
         self.auto_spec.write(w);
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
-        w.str(&self.last_display_id)
-            .u8(self.read_only as u8)
-            .u8(self.privacy_screen as u8)
-            .u8(self.lock_on_disconnect as u8);
+        w.str(&self.last_display_id).u8(self.read_only as u8);
+        if self.legacy_plus {
+            w.u8(self.auto_privacy as u8).u8(self.lock_on_disconnect as u8);
+        } else if self.lock_on_disconnect {
+            w.u8(self.auto_privacy as u8).u8(0).u8(1);
+        } else if self.auto_privacy {
+            w.u8(1);
+        }
     }
 
     fn read(r: &mut R) -> Result<Self> {
+        let auto_spec = VdisplaySpec::read(r)?;
+        let auto_mode = r.u8()?;
+        let saved_spec = VdisplaySpec::read(r)?;
+        let last_display_id = r.str()?;
+        let read_only = r.u8()? != 0;
+        let legacy_plus = r.0.len() == 2;
+        let auto_privacy = !r.0.is_empty() && r.u8()? != 0;
+        let legacy_lock = !r.0.is_empty() && r.u8()? != 0;
+        let lock_on_disconnect = if legacy_plus {
+            legacy_lock
+        } else {
+            !r.0.is_empty() && r.u8()? != 0
+        };
         Ok(Self {
-            auto_spec: VdisplaySpec::read(r)?,
-            auto_mode: r.u8()?,
-            saved_spec: VdisplaySpec::read(r)?,
-            last_display_id: r.str()?,
-            read_only: r.u8()? != 0,
-            privacy_screen: r.u8()? != 0,
-            lock_on_disconnect: r.u8()? != 0,
+            auto_spec,
+            auto_mode,
+            saved_spec,
+            last_display_id,
+            read_only,
+            auto_privacy,
+            lock_on_disconnect,
+            legacy_plus,
         })
     }
 }
@@ -455,13 +475,18 @@ pub enum Msg {
     /// code if I am redeeming one, a change to its place in my device
     /// list (`meet::EVENT_*`), what I am (`PLATFORM_*`), and optional hardware
     /// form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8 },
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String },
     /// The answer: the other side knows me, where I stand in its device
     /// list (`meet::EVENT_*`, as in a hello), what it is (`PLATFORM_*`), and
     /// optional hardware form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8 },
+    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8, version: String },
     /// The answer: it does not (`meet::REFUSE_*`).
     MeetRefuse { reason: u8 },
+    /// On the meet ALPN, from an `auto_accept`-authorized controller: remote
+    /// management request (`ADMIN_*`) with UTF-8 payload.
+    AdminReq { kind: u8, payload: String },
+    /// Answer to `AdminReq`.
+    AdminResp { ok: bool, payload: String },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
     /// change: all displays, left to right, and the index of the streamed one.
     Monitors { list: Vec<MonitorDesc>, current: u8 },
@@ -512,8 +537,6 @@ pub enum Msg {
     SessionSecurityResult { ok: bool, message: String },
     /// Viewer -> host: turn the active privacy screen on or off.
     SetPrivacyScreen { on: bool },
-    /// Host -> viewer: current privacy screen state and an optional error.
-    PrivacyScreenState { on: bool, error: String },
     /// Viewer -> host: in Peripheral mode the viewer draws the host cursor
     /// shape/position itself, so the host must keep reporting pointer moves
     /// even while remote input is being injected.
@@ -523,6 +546,11 @@ pub enum Msg {
     DisplayScale { percent: u16 },
     /// Host -> viewer: a one-line status message worth showing to the user.
     Notice { message: String },
+    /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
+    PrivacyScreenState { on: bool, error: String, allowed: bool },
+    /// Viewer -> host: whether to automatically lock the host workstation when this session disconnects (auto-accept devices only).
+    SetLockOnDisconnect { on: bool },
+    LegacyPlusPrivacyState { on: bool, error: String },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -607,6 +635,12 @@ pub const FORM_DESKTOP: u8 = 1;
 pub const FORM_LAPTOP: u8 = 2;
 pub const FORM_PHONE: u8 = 3;
 pub const FORM_TABLET: u8 = 4;
+
+/// Remote management requests sent on the meet ALPN (`Msg::AdminReq`).
+pub const ADMIN_GET_CONFIG: u8 = 1;
+pub const ADMIN_SET_CONFIG: u8 = 2;
+pub const ADMIN_TRIGGER_UPDATE: u8 = 3;
+pub const ADMIN_CHECK_UPDATE: u8 = 4;
 
 /// True when the peer is a mobile device (Android phone or tablet).
 pub fn is_mobile(platform: u8, form: u8) -> bool {
@@ -726,6 +760,8 @@ impl Msg {
             Msg::MeetHi { .. } => 60,
             Msg::MeetWelcome { .. } => 61,
             Msg::MeetRefuse { .. } => 62,
+            Msg::AdminReq { .. } => 63,
+            Msg::AdminResp { .. } => 64,
             Msg::Monitors { .. } => 70,
             Msg::SelectMonitor { .. } => 71,
             Msg::Windows { .. } => 72,
@@ -747,11 +783,13 @@ impl Msg {
             Msg::MoveWindowToMonitor { .. } => 84,
             Msg::SessionSecurity { .. } => 85,
             Msg::SessionSecurityResult { .. } => 86,
-            Msg::SetPrivacyScreen { .. } => 87,
-            Msg::PrivacyScreenState { .. } => 88,
+            Msg::LegacyPlusPrivacyState { .. } => 88,
             Msg::CursorMode { .. } => 89,
             Msg::DisplayScale { .. } => 90,
             Msg::Notice { .. } => 91,
+            Msg::SetPrivacyScreen { .. } => 85,
+            Msg::PrivacyScreenState { .. } => 86,
+            Msg::SetLockOnDisconnect { .. } => 87,
         }
     }
 
@@ -813,24 +851,36 @@ impl Msg {
             Msg::Desktop { name } => {
                 w.str(name);
             }
-            Msg::MeetHi { name, home, token, event, platform, form } => {
+            Msg::MeetHi { name, home, token, event, platform, form, version } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
                 w.u8(*platform);
-                if *form != FORM_UNKNOWN {
+                if *form != FORM_UNKNOWN || !version.is_empty() {
                     w.u8(*form);
                 }
+                if !version.is_empty() {
+                    w.str(version);
+                }
             }
-            Msg::MeetWelcome { name, home, event, platform, form } => {
+            Msg::MeetWelcome { name, home, event, platform, form, version } => {
                 w.str(name).long_str(home).u8(*event).u8(*platform);
-                if *form != FORM_UNKNOWN {
+                if *form != FORM_UNKNOWN || !version.is_empty() {
                     w.u8(*form);
+                }
+                if !version.is_empty() {
+                    w.str(version);
                 }
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
+            }
+            Msg::AdminReq { kind, payload } => {
+                w.u8(*kind).long_str(payload);
+            }
+            Msg::AdminResp { ok, payload } => {
+                w.u8(*ok as u8).long_str(payload);
             }
             Msg::Stats(s) => {
                 w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm);
@@ -938,8 +988,14 @@ impl Msg {
             Msg::SetPrivacyScreen { on } => {
                 w.u8(*on as u8);
             }
-            Msg::PrivacyScreenState { on, error } => {
+            Msg::PrivacyScreenState { on, error, allowed } => {
+                w.u8(*on as u8).long_str(error).u8(*allowed as u8);
+            }
+            Msg::LegacyPlusPrivacyState { on, error } => {
                 w.u8(*on as u8).long_str(error);
+            }
+            Msg::SetLockOnDisconnect { on } => {
+                w.u8(*on as u8);
             }
             Msg::CursorMode { host } => {
                 w.u8(*host as u8);
@@ -1038,14 +1094,18 @@ impl Msg {
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
                 let platform = r.u8()?;
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                Msg::MeetHi { name, home, token, event, platform, form }
+                let version = r.str().unwrap_or_default();
+                Msg::MeetHi { name, home, token, event, platform, form, version }
             }
             61 => {
                 let (name, home, event, platform) = (r.str()?, r.long_str()?, r.u8()?, r.u8()?);
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                Msg::MeetWelcome { name, home, event, platform, form }
+                let version = r.str().unwrap_or_default();
+                Msg::MeetWelcome { name, home, event, platform, form, version }
             }
             62 => Msg::MeetRefuse { reason: r.u8()? },
+            63 => Msg::AdminReq { kind: r.u8()?, payload: r.long_str()? },
+            64 => Msg::AdminResp { ok: r.u8()? != 0, payload: r.long_str()? },
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
                 let mut list = Vec::with_capacity(n as usize);
@@ -1105,13 +1165,22 @@ impl Msg {
             82 => Msg::WatchWindows { mode: r.u8()? },
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
-            85 => Msg::SessionSecurity { privacy_screen: r.u8()? != 0, lock_on_disconnect: r.u8()? != 0 },
-            86 => Msg::SessionSecurityResult { ok: r.u8()? != 0, message: r.long_str()? },
-            87 => Msg::SetPrivacyScreen { on: r.u8()? != 0 },
-            88 => Msg::PrivacyScreenState { on: r.u8()? != 0, error: r.long_str()? },
+            85 if body.len() == 2 => Msg::SessionSecurity { privacy_screen: r.u8()? != 0, lock_on_disconnect: r.u8()? != 0 },
+            88 => Msg::LegacyPlusPrivacyState { on: r.u8()? != 0, error: r.long_str()? },
             89 => Msg::CursorMode { host: r.u8()? != 0 },
             90 => Msg::DisplayScale { percent: r.u16()? },
             91 => Msg::Notice { message: r.long_str()? },
+            85 => Msg::SetPrivacyScreen { on: r.u8()? != 0 },
+            86 => {
+                let on = r.u8()? != 0;
+                let error = r.long_str()?;
+                if r.0.is_empty() {
+                    Msg::SessionSecurityResult { ok: on, message: error }
+                } else {
+                    Msg::PrivacyScreenState { on, error, allowed: r.u8()? != 0 }
+                }
+            }
+            87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1135,6 +1204,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn privacy_messages_keep_upstream_tags_and_distinguish_legacy_plus() {
+        let upstream_toggle = Msg::SetPrivacyScreen { on: true };
+        assert_eq!(&upstream_toggle.encode()[4..], &[85, 1]);
+        assert_eq!(Msg::decode(&[85, 1]).unwrap(), upstream_toggle);
+        assert_eq!(
+            Msg::decode(&[85, 1, 0]).unwrap(),
+            Msg::SessionSecurity { privacy_screen: true, lock_on_disconnect: false }
+        );
+        assert_eq!(&Msg::SetLockOnDisconnect { on: true }.encode()[4..], &[87, 1]);
+        let upstream_state = Msg::PrivacyScreenState { on: true, error: String::new(), allowed: false };
+        assert_eq!(&upstream_state.encode()[4..], &[86, 1, 0, 0, 0]);
+        assert_eq!(Msg::decode(&upstream_state.encode()[4..]).unwrap(), upstream_state);
+        assert_eq!(
+            Msg::decode(&[88, 1, 0, 0]).unwrap(),
+            Msg::LegacyPlusPrivacyState { on: true, error: String::new() }
+        );
+    }
+
+    #[test]
+    fn display_hello_distinguishes_upstream_legacy_and_current_privacy_flags() {
+        for (tail, auto_privacy, lock_on_disconnect, legacy_plus) in [
+            (&[][..], false, false, false),
+            (&[1][..], true, false, false),
+            (&[1, 0][..], true, false, true),
+            (&[0, 1][..], false, true, true),
+            (&[0, 0, 1][..], false, true, false),
+        ] {
+            let vdisplay = VdisplayHello { auto_privacy, lock_on_disconnect, legacy_plus, ..Default::default() };
+            let mut encoded = W(Vec::new());
+            VdisplayHello::default().write(&mut encoded);
+            encoded.0.extend_from_slice(tail);
+            assert_eq!(VdisplayHello::read(&mut R(&encoded.0)).unwrap(), vdisplay);
+            let mut actual = W(Vec::new());
+            vdisplay.write(&mut actual);
+            assert_eq!(actual.0, encoded.0);
+        }
+    }
+
+    #[test]
     fn messages_round_trip() {
         let all = [
             Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Quality::default(), vdisplay: VdisplayHello::default() },
@@ -1149,8 +1257,9 @@ mod tests {
                     saved_spec: VdisplaySpec { width: 3440, height: 1440, hz: 100, dpi_percent: 100 },
                     last_display_id: r"\\.\DISPLAY1".into(),
                     read_only: true,
-                    privacy_screen: true,
+                    auto_privacy: false,
                     lock_on_disconnect: true,
+                    ..VdisplayHello::default()
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
@@ -1182,13 +1291,17 @@ mod tests {
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
-            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
-            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET },
-            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN },
-            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP },
-            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
-            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE },
-            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into() },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new() },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP, version: "1.0.5".into() },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE, version: String::new() },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::AdminReq { kind: ADMIN_GET_CONFIG, payload: String::new() },
+            Msg::AdminReq { kind: ADMIN_SET_CONFIG, payload: "public_relays=0\nhost_only=1\n".into() },
+            Msg::AdminResp { ok: true, payload: "version=1.0.5\n".into() },
+            Msg::AdminResp { ok: false, payload: "unauthorized".into() },
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
@@ -1209,13 +1322,23 @@ mod tests {
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
             Msg::SetPrivacyScreen { on: true },
             Msg::SetPrivacyScreen { on: false },
-            Msg::PrivacyScreenState { on: true, error: String::new() },
-            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into() },
+            Msg::LegacyPlusPrivacyState { on: true, error: String::new() },
             Msg::CursorMode { host: true },
             Msg::CursorMode { host: false },
             Msg::DisplayScale { percent: 125 },
             Msg::DisplayScale { percent: 200 },
             Msg::Notice { message: "显示缩放已设置为 125%".into() },
+            Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
+            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },
+            Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
+            Msg::SetLockOnDisconnect { on: true },
+            Msg::SetLockOnDisconnect { on: false },
+            Msg::Hello {
+                caps: CAN_HEVC,
+                proof: String::new(),
+                quality: Quality::default(),
+                vdisplay: VdisplayHello { auto_privacy: true, ..VdisplayHello::default() },
+            },
             Msg::TextInput { text: "你好世界 👋 hello\nline2".into() },
             Msg::Windows {
                 list: vec![WindowDesc {
@@ -1271,7 +1394,7 @@ mod tests {
 
     #[test]
     fn long_names_are_cut_on_a_character_boundary() {
-        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP }.encode();
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() }.encode();
         let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
         assert_eq!(form, FORM_DESKTOP);
@@ -1287,6 +1410,7 @@ mod tests {
             event: 0,
             platform: PLATFORM_PC,
             form: FORM_UNKNOWN,
+            version: String::new(),
         }.encode();
         let with_form = Msg::MeetHi {
             name: "old-pc".into(),
@@ -1295,14 +1419,16 @@ mod tests {
             event: 0,
             platform: PLATFORM_PC,
             form: FORM_LAPTOP,
+            version: String::new(),
         }.encode();
         assert_eq!(with_form.len(), legacy_hi.len() + 1);
         assert_eq!(&with_form[4..with_form.len() - 1], &legacy_hi[4..]);
         assert_eq!(*with_form.last().unwrap(), FORM_LAPTOP);
-        // Decoding legacy bytes yields FORM_UNKNOWN cleanly.
-        let Msg::MeetHi { form, platform, .. } = Msg::decode(&legacy_hi[4..]).unwrap() else { panic!() };
+        // Decoding legacy bytes yields FORM_UNKNOWN and empty version cleanly.
+        let Msg::MeetHi { form, platform, version, .. } = Msg::decode(&legacy_hi[4..]).unwrap() else { panic!() };
         assert_eq!(platform, PLATFORM_PC);
         assert_eq!(form, FORM_UNKNOWN);
+        assert!(version.is_empty());
         assert!(!is_mobile(PLATFORM_PC, FORM_LAPTOP));
         assert!(is_mobile(PLATFORM_ANDROID, FORM_TABLET));
         assert_eq!(normalize_form(PLATFORM_ANDROID, FORM_UNKNOWN), FORM_PHONE);

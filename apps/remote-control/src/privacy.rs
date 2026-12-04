@@ -71,6 +71,8 @@ use crate::{
 
 /// Grace period after an unexpected disconnect before locking & restoring physical displays.
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(12);
+/// Shorter grace period when QUIC already waited `IDLE_TIMEOUT` (10 s) to detect silence.
+pub const TIMEOUT_RECONNECT_GRACE: Duration = Duration::from_secs(4);
 
 /// Recovery file stored next to `device.key`.
 pub fn recovery_path(key_path: &Path) -> PathBuf {
@@ -209,6 +211,7 @@ struct Inner {
     vdisplay: Option<VirtualDisplayManager>,
     op_lock: Mutex<()>,
     state: Mutex<Option<ActivePrivacy>>,
+    pending_lock_peer: Mutex<Option<String>>,
     grace_gen: AtomicU64,
 }
 
@@ -227,6 +230,7 @@ impl PrivacyController {
                 vdisplay,
                 op_lock: Mutex::new(()),
                 state: Mutex::new(None),
+                pending_lock_peer: Mutex::new(None),
                 grace_gen: AtomicU64::new(0),
             }),
         };
@@ -340,7 +344,7 @@ impl PrivacyController {
                     tr("镜像虚拟屏已不存在", "The mirrored virtual display is no longer available")
                 );
             };
-            if session_locked() {
+            if session_locked(self.inner.service) {
                 log!("privacy: re-enabling mirror while Windows is locked");
             }
             let _ = crate::desktop::follow();
@@ -366,7 +370,7 @@ impl PrivacyController {
         // to apply the exclusive topology there. If the current process cannot
         // touch the secure desktop, SetDisplayConfig below returns an explicit
         // error and the half-created display is cleaned up.
-        if session_locked() {
+        if session_locked(self.inner.service) {
             log!("privacy: enabling while Windows is locked; secure-desktop display switch may be restricted");
         }
 
@@ -703,13 +707,13 @@ impl PrivacyController {
     /// Grace-timer variant: re-checks the generation under the operation lock so
     /// a reconnect that just re-enabled privacy is never torn down by an older
     /// disconnect timer.
-    fn disable_after_grace(&self, epoch: u64, owner_session: u64) -> Result<bool> {
+    fn disable_after_grace(&self, epoch: u64, owner_session: u64, lock_first: bool) -> Result<bool> {
         let _op = self.inner.op_lock.lock().unwrap();
         if self.inner.grace_gen.load(Ordering::SeqCst) != epoch {
             return Ok(false);
         }
         self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-        self.disable_locked(Some(owner_session), true, false)
+        self.disable_locked(Some(owner_session), lock_first, false)
             .map(|result| result.0)
     }
 
@@ -959,9 +963,15 @@ impl PrivacyController {
     }
 
     /// Called when `peer_id` connects: cancels any pending disconnect grace timer
-    /// if this peer owns the active privacy screen. Returns `true` if privacy
-    /// screen is currently active for `peer_id`.
+    /// if owned by `peer_id`. Returns `true` if privacy is active for this peer.
     pub fn on_peer_connected(&self, peer_id: &str, session_id: u64) -> bool {
+        {
+            let mut pending = self.inner.pending_lock_peer.lock().unwrap();
+            if pending.as_deref().is_some_and(|p| should_cancel_grace(p, peer_id)) {
+                *pending = None;
+                self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         let mut state = self.inner.state.lock().unwrap();
         let active_for_peer = state
             .as_mut()
@@ -985,28 +995,84 @@ impl PrivacyController {
         active_for_peer && enabled
     }
 
-    /// Called when `peer_id` has no remaining active desktop sessions: starts the
-    /// `RECONNECT_GRACE` countdown before locking Windows and restoring physical displays.
-    pub fn on_peer_disconnected(&self, peer_id: &str, session_id: u64) {
-        let owner_session = self
+    /// Locks the host workstation when `peer_id` disconnects with "lock on disconnect"
+    /// enabled (without privacy screen active). Cancels if `peer_id` reconnects within `grace`.
+    pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
+        if self.is_active() {
+            return;
+        }
+        *self.inner.pending_lock_peer.lock().unwrap() = Some(peer_id.to_string());
+        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ctrl = self.clone();
+        if grace.is_zero() {
+            log!("privacy: lock-on-disconnect enabled and session closed cleanly; locking workstation");
+            let _ = thread::Builder::new().name("disconnect-lock".into()).spawn(move || {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
+                let _ = lock_workstation_and_wait(ctrl.inner.service);
+            });
+            return;
+        }
+        log!(
+            "privacy: lock-on-disconnect enabled; waiting {} s for reconnect before locking workstation",
+            grace.as_secs()
+        );
+        let _ = thread::Builder::new().name("disconnect-lock-grace".into()).spawn(move || {
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
+            log!("privacy: disconnect-lock grace elapsed; locking workstation");
+            let _ = lock_workstation_and_wait(ctrl.inner.service);
+        });
+    }
+
+    /// Called when `peer_id` has no remaining active desktop sessions:
+    /// - `grace.is_zero()`: viewer intentionally closed the session, so lock
+    ///   Windows and restore physical displays immediately without waiting.
+    /// - `grace > 0`: wait `grace` for reconnect before locking and restoring
+    ///   physical displays (`TIMEOUT_RECONNECT_GRACE` after QUIC idle timeout,
+    ///   `RECONNECT_GRACE` for other unexpected drops / route switches).
+    pub fn on_peer_disconnected(&self, peer_id: &str, session_id: u64, grace: Duration, lock_on_disconnect: bool) {
+        let owned = self
             .inner
             .state
             .lock()
             .unwrap()
             .as_ref()
             .filter(|a| a.owner_peer_id == peer_id && a.owner_session_id == session_id)
-            .map(|a| a.owner_session_id);
-        let Some(owner_session) = owner_session else {
+            .map(|a| a.enabled);
+        let Some(privacy_enabled) = owned else {
             return;
         };
+        let lock_first = privacy_enabled || lock_on_disconnect;
         let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl = self.clone();
+        if grace.is_zero() {
+            log!("privacy: owner peer closed session cleanly; locking workstation and restoring physical displays");
+            let _ = thread::Builder::new().name("privacy-disconnect".into()).spawn(move || {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                let _ = ctrl.disable_after_grace(epoch, session_id, lock_first);
+            });
+            return;
+        }
         log!(
             "privacy: owner peer disconnected; waiting {} s for reconnect before locking & restoring",
-            RECONNECT_GRACE.as_secs()
+            grace.as_secs()
         );
         let _ = thread::Builder::new().name("privacy-grace".into()).spawn(move || {
-            let deadline = Instant::now() + RECONNECT_GRACE;
+            let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
                 if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
                     return;
@@ -1017,7 +1083,7 @@ impl PrivacyController {
                 return;
             }
             log!("privacy: reconnect grace elapsed; locking workstation and restoring physical displays");
-            let _ = ctrl.disable_after_grace(epoch, owner_session);
+            let _ = ctrl.disable_after_grace(epoch, session_id, lock_first);
         });
     }
 
@@ -1474,16 +1540,24 @@ fn restore_display_config(
     }
 }
 
+/// Pure helper: whether `disable` should spawn the background unlock-restore
+/// watcher after `SetDisplayConfig` failed on the Winlogon desktop.
 /// A secure desktop can also be a UAC prompt. Only WTS can confirm the session lock.
-fn session_locked() -> bool {
+fn session_locked(service: bool) -> bool {
     use windows::Win32::System::RemoteDesktop::{
-        WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTSFreeMemory,
-        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+        WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
+        WTSSessionInfoEx, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
     };
     let mut buf = windows::core::PWSTR::null();
     let mut len = 0;
     unsafe {
-        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION,
+        let session_id = if service {
+            let console = WTSGetActiveConsoleSessionId();
+            if console != u32::MAX { console } else { WTS_CURRENT_SESSION }
+        } else {
+            WTS_CURRENT_SESSION
+        };
+        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session_id,
             WTSSessionInfoEx, &mut buf, &mut len).is_err() || buf.is_null() { return false; }
         let locked = len as usize >= size_of::<WTSINFOEXW>() && {
             let info = &*buf.0.cast::<WTSINFOEXW>();
@@ -1494,60 +1568,55 @@ fn session_locked() -> bool {
     }
 }
 
-fn lock_workstation_and_wait(service: bool) -> bool {
-    // Lock transitions can lag under rapid connect/disconnect churn, so give the
-    // shell a few chances before declaring failure; a false negative here used
-    // to leave physical displays dark until the next reconnect.
-    for attempt in 0..3 {
-        if session_locked() {
+fn wait_for_session_lock(service: bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if session_locked(service) {
             return true;
         }
-        let locked = if service {
-            // Service helper runs as SYSTEM; LockWorkStation requires the interactive user's security context.
-            let via_imp = crate::term_proc::as_user(true, || unsafe { LockWorkStation() })
-                .ok()
-                .and_then(|r| r.ok())
-                .is_some();
-            if via_imp {
-                true
-            } else {
-                spawn_lock_as_user().is_ok()
+        thread::sleep(Duration::from_millis(100));
+    }
+    session_locked(service)
+}
+
+fn lock_workstation_and_wait(service: bool) -> bool {
+    if session_locked(service) {
+        return true;
+    }
+    if service {
+        // In service mode (SYSTEM), spawning rundll32 in the interactive user's
+        // session is far more reliable than impersonated LockWorkStation.
+        match spawn_lock_as_user() {
+            Ok(()) => {
+                if wait_for_session_lock(true, Duration::from_millis(2500)) {
+                    log!("privacy: workstation locked via user helper before restoring physical displays");
+                    return true;
+                }
             }
-        } else {
-            unsafe { LockWorkStation() }.is_ok()
-        };
-        if !locked {
-            log!(
-                "privacy: LockWorkStation attempt {} did not report success; waiting for desktop transition",
-                attempt + 1
-            );
-        }
-        let deadline = Instant::now() + Duration::from_millis(1200);
-        while Instant::now() < deadline {
-            if session_locked() {
-                log!("privacy: workstation locked before restoring physical displays");
-                return true;
+            Err(e) => {
+                log!("privacy: spawn_lock_as_user failed: {e:#}; trying impersonated LockWorkStation");
             }
-            thread::sleep(Duration::from_millis(100));
         }
+        match crate::term_proc::as_user(true, || unsafe { LockWorkStation() }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log!("privacy: impersonated LockWorkStation failed: {e}"),
+            Err(e) => log!("privacy: as_user(LockWorkStation) failed: {e:#}"),
+        }
+        if wait_for_session_lock(true, Duration::from_millis(1500)) {
+            log!("privacy: workstation locked via impersonation fallback");
+            return true;
+        }
+        return false;
+    }
+
+    if let Err(e) = unsafe { LockWorkStation() } {
+        log!("privacy: LockWorkStation failed: {e}; waiting briefly for desktop transition");
+    }
+    if wait_for_session_lock(false, Duration::from_millis(4000)) {
+        log!("privacy: workstation locked before restoring physical displays");
+        return true;
     }
     false
-}
-
-pub fn lock_workstation(service: bool) -> Result<()> {
-    if lock_workstation_and_wait(service) {
-        Ok(())
-    } else {
-        bail!("{}", tr("无法确认 Windows 已进入锁屏", "Could not confirm that Windows entered the lock screen"))
-    }
-}
-
-pub fn should_lock_after_disconnect(
-    enabled: bool,
-    normal_disconnect: bool,
-    replaced: bool,
-) -> bool {
-    enabled && normal_disconnect && !replaced
 }
 
 fn spawn_lock_as_user() -> Result<()> {
@@ -1572,7 +1641,9 @@ fn spawn_lock_as_user() -> Result<()> {
         let _ = CloseHandle(user_tok);
         dup.map_err(|e| anyhow!("DuplicateTokenEx: {e}"))?;
 
-        let mut cmd: Vec<u16> = "rundll32.exe user32.dll,LockWorkStation\0".encode_utf16().collect();
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let cmd_str = format!("\"{sysroot}\\System32\\rundll32.exe\" user32.dll,LockWorkStation\0");
+        let mut cmd: Vec<u16> = cmd_str.encode_utf16().collect();
         let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
         let si = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -1998,14 +2069,6 @@ mod tests {
     }
 
     #[test]
-    fn lock_after_disconnect_requires_enabled_normal_non_replaced_session() {
-        assert!(should_lock_after_disconnect(true, true, false));
-        assert!(!should_lock_after_disconnect(false, true, false));
-        assert!(!should_lock_after_disconnect(true, false, false));
-        assert!(!should_lock_after_disconnect(true, true, true));
-    }
-
-    #[test]
     fn privacy_session_spec_keeps_controller_aspect_ratio() {
         let phone = VdisplaySpec {
             width: 2400,
@@ -2094,7 +2157,7 @@ mod tests {
         let stale_epoch = controller.inner.grace_gen.load(Ordering::SeqCst);
         controller.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
 
-        assert!(!controller.disable_after_grace(stale_epoch, 11).unwrap());
+        assert!(!controller.disable_after_grace(stale_epoch, 11, true).unwrap());
         assert!(controller.is_active());
     }
 
@@ -2104,7 +2167,7 @@ mod tests {
         *controller.inner.state.lock().unwrap() = Some(test_active("peer-a", 22));
         let before = controller.inner.grace_gen.load(Ordering::SeqCst);
 
-        controller.on_peer_disconnected("peer-a", 11);
+        controller.on_peer_disconnected("peer-a", 11, Duration::ZERO, true);
 
         assert_eq!(controller.inner.grace_gen.load(Ordering::SeqCst), before);
         assert!(controller.is_active());
