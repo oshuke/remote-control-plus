@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "remote-control-plus"
+path = "src/main.rs"
+
 [features]
 # A lobby that draws a made-up device list and does nothing else: no node,
 # no service, no network, no tray icon. For trying out the look next to the
@@ -99,6 +103,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
+    "Win32_System_Shutdown",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

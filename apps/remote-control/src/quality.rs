@@ -1,7 +1,7 @@
 //! The viewer's 画面 menu: resolution, frame rate, highest bitrate,
 //! 文字清晰 (YUV 4:4:4, offered when both ends can) and 线路 (only through a
 //! self-hosted relay, offered when there is one), kept per device in
-//! `%APPDATA%\remote-control\quality.txt`, one line per device
+//! `%APPDATA%\remote-control-plus\quality.txt`, one line per device
 //! (`<id>\t<resolution>\t<fps>\t<mbps>\t<sharp 0|1>\t<relay only 0|1>`, 0 for
 //! 自动); a device without a line gets the defaults (自动 everywhere, off). A
 //! picture choice goes to the host at once (`Msg::Quality`); the host answers
@@ -420,6 +420,8 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         saved_spec: custom,
         last_display_id: pref.last_display_id,
         read_only,
+        privacy_screen: false,
+        lock_on_disconnect: false,
     }
 }
 

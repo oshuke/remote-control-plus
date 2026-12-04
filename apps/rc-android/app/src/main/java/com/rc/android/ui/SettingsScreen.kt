@@ -37,6 +37,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,10 +56,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -79,6 +85,7 @@ import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
+    localDeviceId: String,
     customName: String,
     modelName: String,
     maxNameLen: Int,
@@ -92,6 +99,10 @@ fun SettingsScreen(
     networkCheck: NetworkCheckPhase,
     onRunNetworkCheck: () -> Unit,
     onCopyNetworkReport: () -> Unit,
+    privacyScreenEnabled: Boolean,
+    onSetPrivacyScreenEnabled: (Boolean) -> Unit,
+    lockOnDisconnectEnabled: Boolean,
+    onSetLockOnDisconnectEnabled: (Boolean) -> Unit,
     version: String,
     update: UpdatePhase,
     onCheckUpdate: () -> Unit,
@@ -141,6 +152,10 @@ fun SettingsScreen(
                 SectionHead(s.secThisDevice)
                 SettingsGroup {
                     NameRow(customName, modelName, maxNameLen, onSetName)
+                    if (localDeviceId.isNotBlank()) {
+                        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                        DeviceIdRow(localDeviceId)
+                    }
                 }
                 Footnote(s.deviceNameFootnote)
 
@@ -199,6 +214,24 @@ fun SettingsScreen(
                 Footnote(s.netCheckFootnote)
 
                 Spacer(Modifier.height(22.dp))
+                SectionHead(s.secPrivacy)
+                SettingsGroup {
+                    ToggleSettingRow(
+                        title = s.privacyScreenTitle,
+                        checked = privacyScreenEnabled,
+                        onCheckedChange = onSetPrivacyScreenEnabled,
+                    )
+                    HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                    ToggleSettingRow(
+                        title = s.lockOnDisconnectTitle,
+                        checked = lockOnDisconnectEnabled,
+                        onCheckedChange = onSetLockOnDisconnectEnabled,
+                    )
+                }
+                Footnote(s.privacyScreenFootnote)
+                Footnote(s.lockOnDisconnectFootnote)
+
+                Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAbout)
                 SettingsGroup {
                     AboutRow(version, update, onCheckUpdate, onUpdateNow, onRetryUpdate, onInstall)
@@ -206,6 +239,28 @@ fun SettingsScreen(
                 Spacer(Modifier.height(24.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun ToggleSettingRow(title: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = title,
+            color = RcThemeColors.current.label,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f),
+        )
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -463,6 +518,65 @@ private fun NameRow(customName: String, modelName: String, maxLen: Int, onSetNam
 }
 
 @Composable
+private fun DeviceIdRow(localDeviceId: String) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val ctx = LocalContext.current
+    var copiedTick by remember { mutableIntStateOf(0) }
+    var showCopied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedTick) {
+        if (copiedTick == 0) return@LaunchedEffect
+        showCopied = true
+        delay(1_500L)
+        showCopied = false
+    }
+
+    val shortId = remember(localDeviceId) {
+        if (localDeviceId.length > 16) {
+            "${localDeviceId.take(8)}…${localDeviceId.takeLast(8)}"
+        } else {
+            localDeviceId
+        }
+    }
+
+    fun copyId() {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("device_id", localDeviceId))
+        copiedTick++
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .liquidPress(pressedScale = 0.985f, onClick = { copyId() })
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = s.deviceIdLabel, color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = shortId,
+            color = c.label2,
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = if (showCopied) s.copiedTick else s.copyBtn,
+            color = if (showCopied) c.greenText else c.accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
 private fun ChoiceRow(text: String, selected: Boolean, onClick: () -> Unit) {
     val c = RcThemeColors.current
     Row(
@@ -688,7 +802,7 @@ private fun AboutRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(text = "Remote Control v$version", color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(text = "Remote Control Plus v$version", color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Text(
                 text = desc,
                 color = if (phase is UpdatePhase.Failed) c.redText else c.label2,

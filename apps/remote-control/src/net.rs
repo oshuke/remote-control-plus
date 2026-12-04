@@ -3,7 +3,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -123,10 +123,45 @@ pub fn home_relay(ep: &Endpoint) -> Option<RelayUrl> {
     ep.addr().relay_urls().next().cloned()
 }
 
-/// `%APPDATA%\remote-control\device.key` unless overridden.
+/// `%APPDATA%\remote-control-plus\device.key` when that folder is writable,
+/// else the first usable fallback (see `data_dir_candidates`). `RC_DATA_DIR`
+/// overrides the whole choice.
 pub fn default_key_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("remote-control").join("device.key")
+    static CHOSEN: OnceLock<PathBuf> = OnceLock::new();
+    CHOSEN
+        .get_or_init(|| {
+            let candidates = data_dir_candidates();
+            // Keep the existing identity even if the folder has since become read-only.
+            if let Some(existing) = candidates.iter().find(|dir| dir.join("device.key").is_file()) {
+                return existing.join("device.key");
+            }
+            let dir = crate::paths::writable_dir(&candidates, "the device key")
+                .unwrap_or_else(|_| candidates.first().cloned().unwrap_or_else(|| PathBuf::from(".")));
+            dir.join("device.key")
+        })
+        .clone()
+}
+
+/// Where the device key and the files next to it may live, best first.
+/// Every fallback keeps the `remote-control-plus` folder name, so the data
+/// stays identifiable whichever root a restricted launch can actually use.
+fn data_dir_candidates() -> Vec<PathBuf> {
+    if let Some(dir) = std::env::var_os("RC_DATA_DIR") {
+        return vec![PathBuf::from(dir)];
+    }
+    let name = crate::identity::DATA_DIR_NAME;
+    let mut dirs = Vec::new();
+    for var in ["APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+        if let Some(base) = std::env::var_os(var) {
+            dirs.push(PathBuf::from(base).join(name));
+        }
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
+        dirs.push(dir.join(name));
+    }
+    dirs.push(std::env::temp_dir().join(name));
+    dirs.dedup();
+    dirs
 }
 
 /// Held by the one process whose endpoint is online with a device key. The
@@ -173,7 +208,8 @@ pub fn load_key(p: &Path) -> Result<SecretKey> {
     }
     let k = SecretKey::generate();
     if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create {} (set RC_DATA_DIR to choose another folder)", dir.display()))?;
     }
     std::fs::write(p, k.to_bytes()).with_context(|| format!("write {}", p.display()))?;
     Ok(k)

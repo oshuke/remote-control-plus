@@ -161,4 +161,28 @@ class CoordinateMappingTest {
         assertEquals(490, rect.offX)
         assertEquals(295, rect.offY)
     }
+
+    @Test
+    fun relativeCursorMotionWorksWhenPointerIsOutsideVisibleZoomedViewport() {
+        val cw = 1024f
+        val ch = 576f
+        val sw = 2560
+        val sh = 1440
+        val scale = 3f
+        val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh)!!
+
+        val moved = offsetCursorNormByScreenDelta(
+            nx = 0.02f,
+            ny = 0.98f,
+            dx = baseW * scale * 0.1f,
+            dy = -baseH * scale * 0.2f,
+            cw = cw,
+            ch = ch,
+            sw = sw,
+            sh = sh,
+            scale = scale,
+        )!!
+        assertEquals(0.12f, moved.first, 1e-4f)
+        assertEquals(0.78f, moved.second, 1e-4f)
+    }
 }

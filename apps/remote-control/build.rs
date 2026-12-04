@@ -10,6 +10,10 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     // Id 1: the windows load it by this id (theme::icon).
     res.set_icon_with_id("assets/icon.ico", "1");
+    res.set("ProductName", "Remote Control Plus");
+    res.set("FileDescription", "Remote Control Plus");
+    res.set("InternalName", "remote-control-plus");
+    res.set("OriginalFilename", "remote-control-plus.exe");
     res.set("ProductVersion", &version);
     res.set("FileVersion", &version);
     res.compile().expect("compiling the icon resource");

@@ -86,6 +86,11 @@ pub struct PipeShared {
     pub monitors: crate::monitors::Selection,
     /// The desktop has no display (a laptop with its lid closed): nothing to capture.
     pub no_display: AtomicBool,
+    pub privacy_screen_enabled: AtomicBool,
+    /// The viewer draws the host cursor itself (Peripheral mode). While set,
+    /// `cursor::watch` must report pointer moves even right after remote
+    /// injection instead of suppressing them as "the viewer already knows".
+    pub want_host_cursor: AtomicBool,
     /// What the viewer wants the picture to be, and whether that changed
     /// since the capture loop last started.
     pub quality: Mutex<Quality>,
@@ -117,6 +122,8 @@ impl Default for PipeShared {
             display: Mutex::new(RECT::default()),
             monitors: crate::monitors::Selection::default(),
             no_display: AtomicBool::new(false),
+            privacy_screen_enabled: AtomicBool::new(false),
+            want_host_cursor: AtomicBool::new(false),
             quality: Mutex::new(Quality::default()),
             quality_changed: AtomicBool::new(false),
             throttle_fps: AtomicU8::new(0),
@@ -517,6 +524,28 @@ impl Drop for StreamingBoost {
     }
 }
 
+/// Sends a benign zero-delta relative mouse move so DWM / Winlogon composes a
+/// fresh frame when DXGI Desktop Duplication starts on an idle post-RDP screen.
+fn nudge_desktop_composition() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
 /// Runs until `sh.stop` is set. Rebuilds everything after a desktop switch,
 /// mode change or error.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>) {
@@ -526,9 +555,13 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     }
     let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
-    // Keep the machine and its screen awake while someone is connected.
+    let mut display_required = !sh.privacy_screen_enabled.load(Ordering::Acquire);
+    let mut power_state = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+    if display_required {
+        power_state |= ES_DISPLAY_REQUIRED;
+    }
     unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        SetThreadExecutionState(power_state);
     }
     let mut last_err = String::new();
     // What this machine's encoder does on a bitrate change; kept when the
@@ -540,13 +573,25 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
     while !sh.stop.load(Ordering::Relaxed) {
+        let next_display_required = !sh.privacy_screen_enabled.load(Ordering::Acquire);
+        if next_display_required != display_required {
+            display_required = next_display_required;
+            let mut power_state = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+            if display_required {
+                power_state |= ES_DISPLAY_REQUIRED;
+            }
+            unsafe {
+                SetThreadExecutionState(power_state);
+            }
+        }
         match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked) {
             Ok(()) => last_err.clear(),
             Err(e) => {
                 cached_gpu = None;
                 parked = None;
                 let s = format!("{e:#}");
-                sh.no_display.store(s.contains(crate::monitors::NO_DISPLAY), Ordering::Relaxed);
+                let no_disp = s.contains(crate::monitors::NO_DISPLAY) || crate::monitors::probe(&sh.monitors).is_empty();
+                sh.no_display.store(no_disp, Ordering::Relaxed);
                 if s != last_err {
                     log!("capture: {s} (retrying)");
                     last_err = s;
@@ -1304,6 +1349,8 @@ fn stream(
     let mut no_output_since: Option<Instant> = None;
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
+    let stream_start = Instant::now();
+    let mut nudged_display = false;
     let mut desktop_checked = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {
         // The viewer picked another display: at once, not at the next 200 ms check.
@@ -1422,7 +1469,20 @@ fn stream(
                 last_new_frame = Instant::now();
                 refining = false;
             }
-            Grab::Timeout => {}
+            Grab::Timeout => {
+                if frames == 0 && !have_image {
+                    let elapsed = stream_start.elapsed();
+                    if !nudged_display && elapsed >= Duration::from_millis(1500) {
+                        nudged_display = true;
+                        log!("no initial frame after 1.5 s; waking display to prompt desktop composition");
+                        crate::power::wake_screen();
+                        nudge_desktop_composition();
+                    } else if elapsed >= Duration::from_secs(4) {
+                        log!("no initial frame after 4 s; reopening capture");
+                        return Ok(Next::Capture);
+                    }
+                }
+            }
             Grab::Lost => return Ok(Next::Capture),
             Grab::FormatMismatch { actual_fp16 } => {
                 if !actual_fp16 {

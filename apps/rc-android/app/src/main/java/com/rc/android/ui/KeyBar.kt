@@ -73,6 +73,7 @@ private data class K(
 )
 
 private val Shortcuts = listOf(
+    K("开始", Scan.WIN),
     K("复制", 0x2E, chordWith = Scan.CTRL),
     K("粘贴", 0x2F, chordWith = Scan.CTRL),
     K("撤销", 0x2C, chordWith = Scan.CTRL),

@@ -1,24 +1,24 @@
 <div align="center">
   <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
-  <h1>Remote Control</h1>
+  <h1>Remote Control Plus</h1>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><img src="https://img.shields.io/github/v/release/Peteroooooooo/remote-control?style=flat-square&color=3b82f6&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent cross-device control tool</strong></p>
   <p>
     Built with Rust &amp; iroh. No accounts, native frosted-glass UI;<br />
-    144 fps / 4:4:4 / SudoVDA virtual displays, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
+    144 fps / 4:4:4 / SudoVDA virtual displays &amp; privacy screen, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
     Direct P2P first, tuned for packet loss on weak networks; when hole-punching fails, <strong>self-hosted relay only (no free public relay)</strong>.
   </p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download Latest (GitHub)</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
+    <a href="https://github.com/oshuke/remote-control-plus/releases"><strong>Plus releases</strong></a> ·
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Upstream releases</strong></a> ·
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>Upstream CNB mirror</strong></a>
   </p>
   <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>✨ Try Online Demo (Interactive Desktop &amp; Android Preview) →</strong></a>
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Upstream interactive demo</strong></a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-en-dark.png" />
@@ -26,6 +26,25 @@
     <img src="docs/images/lobby-devices-en.png" width="800" alt="Remote Control Lobby" />
   </picture>
 </div>
+
+## Upstream and Credits
+
+Remote Control Plus is an independent derivative of Remote Control. Thanks to Peteroooooooo and all upstream contributors for the remote desktop, P2P transport, self-hosted relay, virtual displays, and cross-device control that Plus builds on. This project retains the upstream Git history and AGPL-3.0 license. [Upstream repository](https://github.com/Peteroooooooo/remote-control) · [License](LICENSE)
+
+Thanks to Leonhart999 for the iOS and iPadOS client and the SLAM & AutoNav console plugin included here from upstream. The iOS client is in testing and requires signing before installation. [iOS build guide](apps/rc-ios/README.md) · [Console plugin](robot_console_plugin/README.md)
+
+## What Plus Adds and Changes
+
+| Area | Changes |
+| --- | --- |
+| Android home and sessions | Larger device cards with screen previews for online devices, a connect button, and running-app icons. A narrower exit dialog, temporary leave, and an option to lock Windows on disconnect. |
+| Physical mouse and keyboard | Fullscreen uses Android's native mouse speed with a Windows cursor image. Clicks, scrolling, and drags map to the streamed viewport, and the idle cursor returns to an arrow. Peripheral detection switches input mode and hides the touch wheel. Windows-key forwarding supports an optional Android accessibility key filter, subject to device behavior. |
+| Touch and orientation | Hold and move for a left-button drag. Hold without moving for a right-click. The orientation policy follows the current app screen. |
+| Windows displays and content scaling | Session virtual displays can match the controller's aspect ratio. Plus improves transitions between the privacy screen and mirrored display, restores display settings when the session ends, and adds host-side content scaling. Display behavior depends on the Windows host, virtual display driver, and monitor layout. |
+| Fingerprint-assisted unlock (experimental) | Opt in per device to store a Windows password encrypted with Android Keystore. When a remote lock screen is detected, fingerprint verification can authorize the connected session to enter that password. Winlogon compatibility needs testing on the target host. |
+| Independent app identity | Windows uses `remote-control-plus.exe` and Android uses `com.rc.android.plus`, with separate installation and configuration from the upstream app. |
+
+Build the Windows executable with `cargo build --release --locked -p remote-control --bin remote-control-plus`. Building Android requires generating the JNI library with Rust and the Android NDK before packaging with Gradle. [Windows and Android build commands and tool versions](.github/workflows/release.yml)
 
 > [!IMPORTANT]
 > **Updating & Compatibility**: Major releases are **not guaranteed to stay backward-compatible**. When upgrading across major versions, please **update all Windows PCs, Android devices, and self-hosted `rc-relay` servers together** — mixing old and new versions may cause connection failures or mid-session disconnects.
@@ -36,7 +55,8 @@
 
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex call `devices`, `shell`, `exec`, and `cp` across your Windows PCs, reusing lobby connections and permissions.
 - **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
-- **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
+- **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session. If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
+- **Android PC Hub (~7.5 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports magnetic/USB/Bluetooth keyboards and mice, Win-key and shortcut passthrough, **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and a device-aspect privacy virtual display. See [Android Guide](docs/guides/android.en.md).
 - **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light & Dark themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
 - **Weak-Network Resilience & Multi-Relay Failover**: Built on QUIC with floored BBRv3 congestion control plus FEC and fast retransmission for steadier streams over mobile hotspots and cross-border links; self-hosted `rc-relay` adds a UDP fast path and fast multi-relay failover.
 - **End-to-End Encrypted + Built-in Doctor**: QUIC TLS with local Ed25519 keys everywhere; built-in **Network Diagnostics** (`remote-control doctor`) inspects IPv6, NAT, firewall, and relays in one click.
@@ -49,7 +69,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **AI Agent / CLI** | **Native `devices`/`shell`/`exec`/`cp` + Skill** | None | None | None | None |
 | **Video & Audio** | 144 fps · 4:4:4 · 24-bit lossless | Up to 120 fps · 4:4:4 | **120+ fps · 4:4:4 · True HDR** | Up to 4K 144 fps (paid tier) | Free tier caps quality / FPS |
-| **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
+| **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + Privacy Screen + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
 | **Mobile UX** | PC Hub + Dock + **Trackpad / Direct-Touch modes** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
 | **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
 | **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
@@ -64,7 +84,7 @@
 - **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile only supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no iOS / iPadOS app.
 - **No free public relay**: Public iroh nodes only exchange hole-punching addresses and never forward video or input. If both sides sit behind symmetric NAT or block all UDP, **you must self-host `rc-relay`**.
 - **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
-- **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no privacy black-screen or Wake-on-LAN.
+- **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no Wake-on-LAN.
 
 ---
 
@@ -89,18 +109,19 @@
 
 ### 1. Remote Desktop & Virtual Displays
 
-Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it on both PCs:
+Download `remote-control-plus.exe` (portable, no installation). It uses a separate app identity, device data directory, background service, and firewall rule, so it can run alongside the original app:
 
 - **LAN**: Click **Control** under **Temporary Devices** and wait for approval.
 - **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
 - **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
+- **Privacy Screen**: Toggle it in one click from the **Displays** menu in the desktop toolbar or Android menu (requires the SudoVDA virtual display driver). Turning it on blanks the host's physical monitors and blocks local mouse/keyboard input while you keep working normally, then restores the screens and desktop icon positions when you turn it off. If you disconnect unexpectedly and don't reconnect within 12 seconds, the host locks Windows first before bringing the monitors back—and even after a crash or reboot, displays come back automatically.
 
 ### 2. Control a PC from Your Phone / Tablet
 
-Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code / pick a QR image from your gallery** (long-press **+** for direct scan).
+Install `remote-control-plus.apk` (Android 10+, arm64). Its distinct package name and Android signing key let it coexist with the original app. LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code / pick a QR image from your gallery** (long-press **+** for direct scan).
 
-- Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, and stylus support — see the [Android Guide](docs/guides/android.en.md) for all gestures.
+- Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad, Direct-Touch and Peripheral modes** with two-finger scroll and stylus support; attaching a magnetic keyboard, Bluetooth keyboard/mouse or USB mouse switches to Peripheral mode automatically — see the [Android Guide](docs/guides/android.en.md) for all gestures.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
@@ -108,13 +129,13 @@ Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear autom
 
 ### 3. Background Service
 
-Enable in **Settings → Background Service → Install** (admin): adds boot auto-start, background presence, and lock-screen / sign-in / UAC control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`.
+Enable in **Settings → Background Service → Install** (admin): adds boot auto-start, background presence, and lock-screen / sign-in / UAC control (lock-screen applies to **My Devices** only). Plus config prefers `%APPDATA%\remote-control-plus` and falls back to `%LOCALAPPDATA%`, the user profile, or the exe folder when that location is not writable; `RC_DATA_DIR` overrides it.
 
 ### 4. AI Agent & CLI
 
 Install via **Settings → AI Integration → AI Skills → Install** on the controller PC so Claude Code / Codex can run commands and copy files across PCs (**My Devices** run without prompts; elevated when the background service is installed).
 
-The exe is not added to PATH; pass its full path on the CLI (in PowerShell: `& "D:\path\remote-control.exe" devices`):
+The exe is not added to PATH; pass its full path on the CLI (in PowerShell: `& "D:\path\remote-control-plus.exe" devices`):
 
 ```powershell
 remote-control devices                          # List online devices
@@ -168,6 +189,7 @@ volumes:
 
 ```powershell
 remote-control set relay rcr1… public off host-only on   # Join private relay, disable public assist, host only
+remote-control set allow <controller-id-or-rc1-code>     # Authorize controller for auto-accept (repeatable)
 remote-control set relay rcr1A… relay rcr1B…             # Multiple relays with auto-selection
 remote-control install-service                           # Install background service (admin)
 ```
@@ -175,22 +197,31 @@ remote-control install-service                           # Install background se
 <details>
 <summary>All <code>set</code> options &amp; batch <code>deploy.bat</code> template</summary>
 
-| Setting | Value | In the window |
+| Setting | Value | In the window / Notes |
 |---|---|---|
 | `relay` | relay code `rcr1…` | Private Relays |
+| `allow` | 64-char hex device ID or `rc1…` code | Authorize controller as "My PC" (auto-accept); repeatable, hot-reloaded without restarting the service |
+| `revoke` | device ID or `rc1…` code | Revoke controller authorization and disconnect active sessions |
 | `public` / `lan` | `on` / `off` | Public Relay Assist / LAN Discovery |
 | `name` | name (`""` for computer name) | Device Name |
 | `language` | `auto` / `zh` / `en` | Language |
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
 | `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
 
-Place `deploy.bat` next to `remote-control.exe` (**Run as administrator** if installing the service):
+Place `deploy.bat` next to `remote-control-plus.exe` (**Run as administrator** if installing the service):
 
 ```bat
 @echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on
-"%~dp0remote-control.exe" install-service
+"%~dp0remote-control-plus.exe" set relay rcr1… public off host-only on
+"%~dp0remote-control-plus.exe" install-service
 pause
+```
+
+To authorize additional ops machines or revoke an old one later (live, no service restart needed):
+
+```powershell
+remote-control set allow <second-controller-id-or-rc1-code>
+remote-control set revoke <old-controller-id>
 ```
 
 </details>

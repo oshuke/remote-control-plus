@@ -24,8 +24,9 @@ internal enum class PadGesture {
 
 internal enum class DirectGesture {
     Pending,
-    Drag,
+    Scroll,
     Hold,
+    Dragging,
     TwoPending,
     TwoPinch,
     TwoScroll,
@@ -422,8 +423,9 @@ internal interface DirectCallbacks {
 /**
  * Pure Direct Touch state machine on a physical desktop:
  * - 1-finger tap (lift < 350ms): left-click at finger position.
- * - 1-finger immediate drag (move > touchSlop): immediate left-button drag (no long-press wait).
- * - 1-finger long-press (350ms held still): right-click on lift (never switches to drag).
+ * - 1-finger drag (move > touchSlop): scroll the window under the finger (wheel),
+ *   matching how a finger scrolls a page on Windows touch screens.
+ * - 1-finger long-press (350ms held still): right-click on lift; moving after the hold starts a left drag.
  * - 2-finger tap: right-click at midpoint.
  * - 2-finger parallel drag: natural scroll (vertical & horizontal), moving the cursor to the
  *   initial midpoint once on entry so Windows scrolls the pane under the fingers (works even when zoomed in).
@@ -446,7 +448,7 @@ internal class DirectGestureController(
 
     private var startPos = Offset.Zero
     private var downMs = 0L
-    private var lastDragPos = Offset.Zero
+    private var lastScrollPos = Offset.Zero
     private var multiDownMs = 0L
     private var multiStartCentroid = Offset.Zero
     private var multiStartSpan = 0f
@@ -462,7 +464,7 @@ internal class DirectGestureController(
     fun onFirstDown(pos: Offset, nowMs: Long) {
         startPos = pos
         downMs = nowMs
-        lastDragPos = pos
+        lastScrollPos = pos
         leftButtonDown = false
         prevCentroid = null
         prevSpan = 0f
@@ -474,7 +476,6 @@ internal class DirectGestureController(
         if (mode != DirectGesture.Pending) return
         mode = DirectGesture.Hold
         callbacks.onHoldBuzz()
-        callbacks.onRipple(startPos, isRight = true)
     }
 
     fun onPointerUpdate(pressed: List<Offset>, nowMs: Long): Boolean {
@@ -507,8 +508,9 @@ internal class DirectGestureController(
             val span = (pressed[0] - pressed[1]).getDistance()
             when (mode) {
                 DirectGesture.Pending,
-                DirectGesture.Drag,
-                DirectGesture.Hold -> {
+                DirectGesture.Scroll,
+                DirectGesture.Hold,
+                DirectGesture.Dragging -> {
                     mode = DirectGesture.TwoPending
                     multiDownMs = nowMs
                     multiStartCentroid = centroid
@@ -566,24 +568,46 @@ internal class DirectGestureController(
         when (mode) {
             DirectGesture.Pending -> {
                 if ((pos - startPos).getDistance() > touchSlop) {
-                    mode = DirectGesture.Drag
+                    mode = DirectGesture.Scroll
                     callbacks.onMouseTo(startPos)
-                    callbacks.sendMouseButton(0, true)
-                    leftButtonDown = true
-                    lastDragPos = pos
-                    callbacks.onMouseTo(pos)
-                    callbacks.onDragStarted(pos)
+                    lastScrollPos = startPos
+                    scrollEmitter.reset()
+                    scrollEmitter.feed(
+                        dx = pos.x - startPos.x,
+                        dy = pos.y - startPos.y,
+                        sendWheel = callbacks::sendWheel,
+                    )
+                    lastScrollPos = pos
                 }
             }
-            DirectGesture.Drag -> {
-                if (pos != lastDragPos) {
-                    lastDragPos = pos
-                    callbacks.onMouseTo(pos)
-                    callbacks.onDragMoved(pos)
+            DirectGesture.Scroll -> {
+                if (pos != lastScrollPos) {
+                    scrollEmitter.feed(
+                        dx = pos.x - lastScrollPos.x,
+                        dy = pos.y - lastScrollPos.y,
+                        sendWheel = callbacks::sendWheel,
+                    )
+                    lastScrollPos = pos
                 }
             }
             DirectGesture.Hold -> {
-                // Stay in Hold until lift; never convert right-click hold into a drag.
+                if ((pos - startPos).getDistance() > touchSlop) {
+                    mode = DirectGesture.Dragging
+                    callbacks.onMouseTo(startPos)
+                    callbacks.sendMouseButton(0, true)
+                    leftButtonDown = true
+                    callbacks.onDragStarted(startPos)
+                    callbacks.onMouseTo(pos)
+                    callbacks.onDragMoved(pos)
+                    lastScrollPos = pos
+                }
+            }
+            DirectGesture.Dragging -> {
+                if (pos != lastScrollPos) {
+                    callbacks.onMouseTo(pos)
+                    callbacks.onDragMoved(pos)
+                    lastScrollPos = pos
+                }
             }
             DirectGesture.TwoPending, DirectGesture.Three -> {
                 // Wait for remaining finger to lift so tap gesture completes cleanly.
@@ -605,19 +629,18 @@ internal class DirectGestureController(
                 callbacks.sendMouseButton(0, false)
                 callbacks.onReleaseModifiers()
             }
-            DirectGesture.Drag -> {
-                if (leftButtonDown) {
-                    callbacks.onMouseTo(lastDragPos)
-                    callbacks.sendMouseButton(0, false)
-                    leftButtonDown = false
-                    callbacks.onDragEnded()
-                    callbacks.onReleaseModifiers()
-                }
-            }
+            DirectGesture.Scroll -> {}
             DirectGesture.Hold -> {
+                callbacks.onRipple(startPos, isRight = true)
                 callbacks.onMouseTo(startPos)
                 callbacks.sendMouseButton(1, true)
                 callbacks.sendMouseButton(1, false)
+                callbacks.onReleaseModifiers()
+            }
+            DirectGesture.Dragging -> {
+                callbacks.sendMouseButton(0, false)
+                leftButtonDown = false
+                callbacks.onDragEnded()
                 callbacks.onReleaseModifiers()
             }
             DirectGesture.TwoPending -> {

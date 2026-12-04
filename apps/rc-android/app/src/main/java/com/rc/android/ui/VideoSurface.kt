@@ -1,5 +1,8 @@
 package com.rc.android.ui
 
+import android.view.MotionEvent
+import android.view.KeyEvent
+import android.view.PointerIcon
 import android.view.Surface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -38,6 +41,9 @@ fun VideoSurface(
     outsideColor: Color = Color.Black,
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
+    onExternalPointerEvent: ((MotionEvent) -> Boolean)? = null,
+    onExternalKeyEvent: ((KeyEvent) -> Boolean)? = null,
+    pointerIcon: PointerIcon? = null,
 ) {
     val density = LocalDensity.current
     val cornerRadiusPx = with(density) { cornerRadius.toPx() }
@@ -60,6 +66,19 @@ fun VideoSurface(
                     onDecoderSurfaceDestroyed = onSurfaceDestroyed,
                 ).also { view ->
                     glViewRef = view
+                    view.isFocusable = true
+                    view.isFocusableInTouchMode = true
+                    view.externalKeyEventHandler = onExternalKeyEvent
+                    view.pointerIcon = pointerIcon
+                    view.setOnGenericMotionListener { _, event ->
+                        view.requestFocus()
+                        onExternalPointerEvent?.invoke(event) == true
+                    }
+                    view.setOnTouchListener { _, event ->
+                        onExternalPointerEvent?.invoke(event) == true
+                    }
+                    view.setOnKeyListener { _, _, event -> onExternalKeyEvent?.invoke(event) == true }
+                    view.post { view.requestFocus() }
                     view.updateRenderParams(
                         streamW = streamWidth,
                         streamH = streamHeight,
@@ -76,6 +95,18 @@ fun VideoSurface(
                 }
             },
             update = { view ->
+                view.isFocusable = true
+                view.isFocusableInTouchMode = true
+                view.externalKeyEventHandler = onExternalKeyEvent
+                view.pointerIcon = pointerIcon
+                view.setOnGenericMotionListener { _, event ->
+                    view.requestFocus()
+                    onExternalPointerEvent?.invoke(event) == true
+                }
+                view.setOnTouchListener { _, event ->
+                    onExternalPointerEvent?.invoke(event) == true
+                }
+                view.setOnKeyListener { _, _, event -> onExternalKeyEvent?.invoke(event) == true }
                 view.updateRenderParams(
                     streamW = streamWidth,
                     streamH = streamHeight,

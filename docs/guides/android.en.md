@@ -2,9 +2,9 @@
 
 <p><a href="android.md">简体中文</a> · <strong>English</strong></p>
 
-Control a Windows PC from an Android phone or tablet. The PC runs `remote-control.exe` as usual; the phone only controls, it cannot be controlled.
+Control a Windows PC from an Android phone or tablet. Run the portable `remote-control-plus.exe` on the PC (no installation needed); the phone only controls, it cannot be controlled.
 
-- Install: download the latest `remote-control.apk` (~7.2 MB) from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases). Requires Android 10+ on 64-bit ARM (arm64).
+- Install: download the latest `remote-control-plus.apk` (~7.2 MB) from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases). Requires Android 10+ on 64-bit ARM (arm64).
 - Update: gear icon (top right) → **Check for Updates**. The app only checks when you tap it and never shows prompts on its own. Some systems (e.g. ColorOS) show risk warnings and ask for the lock-screen password during install; that is system behavior.
 - Appearance & Language: gear icon → **Appearance & Language** supports **System / Light / Dark** themes and **System / 中文 / English** UI.
 
@@ -40,7 +40,7 @@ You land on the PC's home page (**Liquid Glass PC Hub**): the top bar shows the 
 | Button | Action |
 |---|---|
 | ← | Back to the home page |
-| Trackpad / Touch | Switch between trackpad mode and direct-touch mode (below) |
+| Trackpad / Touch / Peripheral | Cycle through the three control modes (below); attaching an external keyboard or mouse switches to Peripheral mode automatically |
 | `1.0×` | Current zoom; appears when zoomed, tap to reset |
 | ⌨ | Opens the shortcut bar and input box without automatically popping up the phone IME (tap **Phone KB** / **PC KB** or the input box as needed); both wheels remain visible while typing |
 | ⟳ | Rotate between landscape and portrait |
@@ -80,7 +80,19 @@ Your finger lands exactly where it touches on the PC screen, like a touchscreen 
 
 When zoomed in, the **bottom-left pan wheel** also appears (pans the viewport only, without moving the PC mouse); the **bottom-right scroll wheel** handles one-handed scrolling (aligned to your last tap region). Styluses work, including the eraser end.
 
-## 6. What the circles mean
+With an Android touchpad accessory, one-finger movement controls the Windows cursor and two-finger vertical or horizontal swipes scroll pages. Touchscreen two-finger scrolling works in all three modes.
+
+## 6. Peripheral mode
+
+Attaching a magnetic keyboard, Bluetooth keyboard, USB/Bluetooth mouse or external touchpad switches full screen to **Peripheral mode** automatically (the capsule also cycles through it). The three modes are exclusive; in Peripheral mode:
+
+- **Keyboard**: every key and combination goes straight to Windows. `Win` opens the Windows Start menu instead of the Android navigation bar.
+- **Mouse**: left, right, middle, back/forward, vertical wheel and horizontal wheel all behave like a desktop mouse; the pointer maps directly onto the remote screen.
+- **Touchpad**: one-finger move, click, drag, two-finger scroll and pinch follow laptop touchpad behavior.
+- **Touch screen**: still works like Direct-touch mode — tap, drag, long-press for right click and two-finger scroll are unchanged.
+- **The bottom-right scroll wheel hides**, because a real mouse wheel replaces it; it comes back when you leave Peripheral mode or unplug the keyboard/mouse.
+
+## 7. What the circles mean
 
 Each tap shows a circle under your finger telling you what the PC received:
 
@@ -89,11 +101,12 @@ Each tap shows a circle under your finger telling you what the PC received:
 | White ripple | Left click |
 | Yellow ripple | Right click / long-press ready |
 
-## 7. Keyboard and shortcuts
+## 8. Keyboard and shortcuts
 
 Tap ⌨ on the capsule or tap with three fingers to open the translucent top shortcut bar and input box without automatically popping up the phone IME. Choose the **phone keyboard** (keeping your current default IME and layout) or expand the **full PC keyboard**; both wheels stay visible while typing:
 
 - **Text input**: type in the top draft box and tap `Send` (or the keyboard send action) to send text to the PC; tap `↵` to send Enter directly. When the box is empty, Backspace and Enter pass through to the PC immediately.
 - **Quick shortcuts**: `Copy`, `Paste`, `Undo`, `All`.
 - **Full PC keyboard**: expand for `Esc`, `Tab`, F1–F12, arrows, `Home` / `End`, `Del`, etc.
+- **Magnetic / USB / Bluetooth keyboards**: keys and chords go straight to Windows in fullscreen. If Android reserves the Windows key as Home, tap **Start** in the keyboard bar to open the remote Start menu.
 - **`Ctrl` / `Alt` / `Shift` / `Win`**: tap once (light blue) to apply to the next key only, e.g. `Ctrl` then `C`. Double-tap (solid blue) to keep it held; tap again to release.

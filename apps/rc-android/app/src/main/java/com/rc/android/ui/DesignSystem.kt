@@ -930,6 +930,14 @@ val QualityMbpsPresets = listOf(
     80 to "80M",
 )
 
+val QualityViewScalePresets = listOf(
+    100 to "100%",
+    125 to "125%",
+    150 to "150%",
+    175 to "175%",
+    200 to "200%",
+)
+
 /** User-facing name of the live connection path reported by the engine. */
 fun pathKindLabel(kind: String): String = when (kind) {
     "direct" -> "直连"
@@ -1046,6 +1054,13 @@ fun QualitySettingsSection(
             selectedValue = quality.mbpsPreset,
             compact = compact,
             onSelect = { v -> onUpdateQuality { it.copy(mbpsPreset = v) } },
+        )
+        QualitySegmentedRow(
+            title = "显示缩放",
+            options = QualityViewScalePresets,
+            selectedValue = quality.viewScalePercent,
+            compact = compact,
+            onSelect = { v -> onUpdateQuality { it.copy(viewScalePercent = v) } },
         )
         if (showRouteOption) {
             Box(

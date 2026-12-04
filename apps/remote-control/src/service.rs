@@ -49,22 +49,21 @@ use windows_service::{
 
 use crate::{goaway, log, pipe};
 
-pub const SERVICE_NAME: &str = "remote-control";
-const SVC_PIPE: &str = r"\\.\pipe\remote-control-svc";
+pub const SERVICE_NAME: &str = crate::identity::SERVICE_NAME;
+const SVC_PIPE: &str = crate::identity::SERVICE_PIPE;
 
 fn known_folder(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(fallback))
 }
 
-/// Where older versions put a copy of the exe (`C:\Program Files\remote-control`).
+/// Legacy install directory used only by this product identity.
 pub fn old_install_dir() -> PathBuf {
-    known_folder("ProgramFiles", r"C:\Program Files").join("remote-control")
+    known_folder("ProgramFiles", r"C:\Program Files").join(crate::identity::DATA_DIR_NAME)
 }
 
-/// Where older versions kept the service's copies of the key, device list
-/// and settings, and its logs (`C:\ProgramData\remote-control`).
+/// Legacy data directory used only by this product identity.
 pub fn old_data_dir() -> PathBuf {
-    known_folder("ProgramData", r"C:\ProgramData").join("remote-control")
+    known_folder("ProgramData", r"C:\ProgramData").join(crate::identity::DATA_DIR_NAME)
 }
 
 /// The device key the service and its helper use (`--key`).

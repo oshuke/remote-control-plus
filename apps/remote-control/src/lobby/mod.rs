@@ -17,7 +17,7 @@ use crate::net;
 
 #[derive(Args, Default)]
 pub struct LobbyArgs {
-    /// Device key file (default: %APPDATA%\remote-control\device.key).
+    /// Device key file (default: %APPDATA%\remote-control-plus\device.key).
     #[arg(long)]
     key: Option<PathBuf>,
     /// Extra arguments for each session's `view` process (for tests).
@@ -77,7 +77,7 @@ fn first_lobby(key: &std::path::Path, log: &std::path::Path) -> bool {
         core::{HSTRING, w},
     };
     let name = HSTRING::from(format!(
-        r"Local\remote-control-lobby-{}",
+        r"Local\remote-control-plus-lobby-{}",
         key.to_string_lossy().to_lowercase().replace('\\', "/")
     ));
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -100,7 +100,7 @@ fn first_lobby(key: &std::path::Path, log: &std::path::Path) -> bool {
                 return false;
             }
             if Instant::now() >= deadline {
-                if let Ok(win) = FindWindowW(None, w!("Remote Control")) {
+                if let Ok(win) = FindWindowW(None, w!("Remote Control Plus")) {
                     if IsIconic(win).as_bool() {
                         let _ = ShowWindow(win, SW_RESTORE);
                     }

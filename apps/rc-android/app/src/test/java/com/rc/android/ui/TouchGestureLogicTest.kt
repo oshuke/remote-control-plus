@@ -442,40 +442,27 @@ class TouchGestureLogicTest {
     }
 
     @Test
-    fun directSingleFingerImmediateDragNeedsNoLongPress() {
+    fun directSingleFingerSwipeScrollsWithoutSelectingContent() {
         val host = FakeDirectHost()
         val ctrl = host.newController()
 
         ctrl.onFirstDown(Offset(300f, 400f), 100L)
-        // Move immediately at +20ms (> 24px touchSlop) -> immediate left-button drag!
+        // Moving past the slop starts page scrolling instead of a left-button selection drag.
         ctrl.onPointerUpdate(listOf(Offset(340f, 400f)), 120L)
-        assertEquals(DirectGesture.Drag, ctrl.mode)
-        assertTrue(ctrl.leftButtonDown)
-        assertTrue(host.dragActive)
+        assertEquals(DirectGesture.Scroll, ctrl.mode)
+        assertFalse(ctrl.leftButtonDown)
+        assertFalse(host.dragActive)
 
         ctrl.onPointerUpdate(listOf(Offset(500f, 420f)), 180L)
         assertTrue(ctrl.onPointerUpdate(emptyList(), 220L))
         assertFalse(ctrl.leftButtonDown)
         assertFalse(host.dragActive)
-        assertEquals(
-            listOf(
-                "to(300,400)",
-                "L:down",
-                "to(340,400)",
-                "dragStart",
-                "to(500,420)",
-                "dragMove",
-                "to(500,420)",
-                "L:up",
-                "dragEnd",
-                "relMod",
-            ),
-            host.events,
-        )
+        assertTrue(host.wheels.isNotEmpty())
+        assertTrue(host.events.none { it == "L:down" || it == "L:up" })
     }
 
     @Test
-    fun directLongPressIsStrictlyRightClickNeverDrag() {
+    fun directLongPressWithoutMoveIsRightClick() {
         val host = FakeDirectHost()
         val ctrl = host.newController()
 
@@ -484,13 +471,49 @@ class TouchGestureLogicTest {
         assertEquals(DirectGesture.Hold, ctrl.mode)
         assertEquals(1, host.buzzCount)
 
-        // Move after hold -> ignored, never switches to left-drag
-        ctrl.onPointerUpdate(listOf(Offset(450f, 400f)), 500L)
-        assertEquals(DirectGesture.Hold, ctrl.mode)
-        assertFalse(ctrl.leftButtonDown)
-
         assertTrue(ctrl.onPointerUpdate(emptyList(), 540L))
+        assertEquals(DirectGesture.Done, ctrl.mode)
+        assertFalse(ctrl.leftButtonDown)
         assertEquals(listOf("rippleR", "to(300,400)", "R:down", "R:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun directLongPressThenMoveStartsLeftDrag() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(300f, 400f), 100L)
+        ctrl.onLongPressTimeout()
+        ctrl.onPointerUpdate(listOf(Offset(450f, 400f)), 500L)
+
+        assertEquals(DirectGesture.Dragging, ctrl.mode)
+        assertTrue(ctrl.leftButtonDown)
+        assertTrue(host.dragActive)
+        assertEquals(
+            listOf("to(300,400)", "L:down", "dragStart", "to(450,400)", "dragMove"),
+            host.events,
+        )
+
+        ctrl.onPointerUpdate(listOf(Offset(500f, 420f)), 520L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 540L))
+        assertFalse(ctrl.leftButtonDown)
+        assertFalse(host.dragActive)
+        assertEquals(
+            listOf(
+                "to(300,400)",
+                "L:down",
+                "dragStart",
+                "to(450,400)",
+                "dragMove",
+                "to(500,420)",
+                "dragMove",
+                "L:up",
+                "dragEnd",
+                "relMod",
+            ),
+            host.events,
+        )
+        assertTrue(host.events.none { it.startsWith("R:") || it == "rippleR" })
     }
 
     @Test

@@ -21,15 +21,33 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked -p rc-ident -p rc-stream -p remote-control update::tests
 
-      - name: Build remote-control.exe
+      - name: Build remote-control-plus.exe
         env:
           RC_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-        run: cargo build --release --locked -p remote-control
+        run: cargo build --release --locked -p remote-control --bin remote-control-plus
+
+      - name: Sign remote-control-plus.exe
+        env:
+          WINDOWS_SIGNING_CERT_B64: ${{ secrets.WINDOWS_SIGNING_CERT_B64 }}
+          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+        shell: pwsh
+        run: |
+          if (-not $env:WINDOWS_SIGNING_CERT_B64 -or -not $env:WINDOWS_SIGNING_PASSWORD) {
+            throw "Windows Authenticode secrets are required for the Plus release"
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "remote-control-plus.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_B64))
+          $signtool = Get-ChildItem "$env:ProgramFiles(x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe was not found" }
+          & $signtool.FullName sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /f $pfx /p $env:WINDOWS_SIGNING_PASSWORD target/release/remote-control-plus.exe
+          if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed" }
+          Remove-Item -LiteralPath $pfx -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: remote-control-windows-x86_64
-          path: target/release/remote-control.exe
+          name: remote-control-plus-windows-x86_64
+          path: target/release/remote-control-plus.exe
           if-no-files-found: error
 
   android:
@@ -69,7 +87,7 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Build remote-control.apk
+      - name: Build remote-control-plus.apk
         env:
           RC_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -83,12 +101,12 @@ jobs:
           rm -f "$RC_ANDROID_KEYSTORE_PATH"
           # Without the keystore Gradle would quietly emit *-unsigned.apk; fail instead.
           mkdir -p dist
-          cp apps/rc-android/app/build/outputs/apk/release/remote-control-release.apk dist/remote-control.apk
+          cp apps/rc-android/app/build/outputs/apk/release/remote-control-plus-release.apk dist/remote-control-plus.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: remote-control-android-arm64
-          path: dist/remote-control.apk
+          name: remote-control-plus-android-arm64
+          path: dist/remote-control-plus.apk
           if-no-files-found: error
 
   publish:
@@ -100,20 +118,20 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: remote-control-windows-x86_64
+          name: remote-control-plus-windows-x86_64
           path: dist
 
       - uses: actions/download-artifact@v4
         with:
-          name: remote-control-android-arm64
+          name: remote-control-plus-android-arm64
           path: dist
 
-      - name: Generate and sign latest.json
+      - name: Generate and sign latest-plus.json
         env:
           TAG: ${{ github.ref_name }}
-          EXE_PATH: dist/remote-control.exe
-          APK_PATH: dist/remote-control.apk
-          OUT_MANIFEST: dist/latest.json
+          EXE_PATH: dist/remote-control-plus.exe
+          APK_PATH: dist/remote-control-plus.apk
+          OUT_MANIFEST: dist/latest-plus.json
           GITHUB_REPO: ${{ github.repository }}
           CNB_REPO: peteroooooooo/remote-control
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -123,17 +141,17 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/remote-control.exe
-            dist/remote-control.apk
-            dist/latest.json
+            dist/remote-control-plus.exe
+            dist/remote-control-plus.apk
+            dist/latest-plus.json
           generate_release_notes: true
 
       - name: Sync release to CNB
         env:
           TAG: ${{ github.ref_name }}
-          EXE_PATH: dist/remote-control.exe
-          APK_PATH: dist/remote-control.apk
-          OUT_MANIFEST: dist/latest.json
+          EXE_PATH: dist/remote-control-plus.exe
+          APK_PATH: dist/remote-control-plus.apk
+          OUT_MANIFEST: dist/latest-plus.json
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: node .github/scripts/publish-release.mjs --sync-cnb

@@ -30,7 +30,7 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
-const CLASS: PCWSTR = w!("remote-control-tray");
+const CLASS: PCWSTR = w!("remote-control-plus-tray");
 /// From the icon (`uCallbackMessage`).
 const WM_TRAY: u32 = WM_APP + 1;
 /// From a second lobby: show the window.
@@ -104,7 +104,7 @@ pub fn hide() {
         };
         copy(
             &mut nid.szInfoTitle,
-            crate::i18n::tr("Remote Control 还在运行", "Remote Control is still running"),
+            crate::i18n::tr("Remote Control Plus 还在运行", "Remote Control Plus is still running"),
         );
         copy(
             &mut nid.szInfo,
@@ -166,7 +166,7 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
             nid.hIcon = HICON(icon.0);
         }
     }
-    let tip: Vec<u16> = "Remote Control".encode_utf16().collect();
+    let tip: Vec<u16> = crate::identity::PRODUCT_NAME.encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
 }

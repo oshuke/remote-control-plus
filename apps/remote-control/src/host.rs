@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -34,7 +34,7 @@ use crate::{
         VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, read_msg,
     },
-    vdisplay::{DisplayKind, DriverState, VirtualDisplayManager},
+    vdisplay::{DisplayKind, DpiApply, DriverState, VirtualDisplayManager},
     video_tx::VideoTx,
 };
 
@@ -73,7 +73,7 @@ pub struct HostArgs {
     /// BBR, which slows to a crawl after a still screen (for comparison).
     #[arg(long, default_value_t = 4.0)]
     pub floor_pacing: f64,
-    /// Device key file (default: %APPDATA%\remote-control\device.key).
+    /// Device key file (default: %APPDATA%\remote-control-plus\device.key).
     #[arg(long)]
     pub key: Option<PathBuf>,
     /// Do not answer LAN discovery (other lobbies on the network will not list this computer).
@@ -129,6 +129,9 @@ impl HostArgs {
 static SESSIONS: std::sync::Mutex<Vec<Connection>> = std::sync::Mutex::new(Vec::new());
 /// Maps active desktop `conn.stable_id()` -> authenticated peer `EndpointId` string.
 static ACTIVE_PEERS: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+/// Strictly increasing per-session id. Privacy ownership compares these ids so a
+/// stale connection can never take the screen back from a newer session.
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Closes every desktop session with `code` (`net::CLOSE_*`), so viewers
 /// learn why at once instead of at the idle timeout.
@@ -186,6 +189,7 @@ pub async fn session(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    privacy: crate::privacy::PrivacyController,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
@@ -193,18 +197,34 @@ pub async fn session(
         old.close(0u32.into(), b"replaced");
     }
     let id = conn.stable_id();
+    let session_id = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
-    let r = stream(&conn, send, &mut recv, hello, cfg, service, peer_id.clone(), peer_name, vdisplay.clone(), floor).await;
+    let r = stream(
+        &conn,
+        send,
+        &mut recv,
+        hello,
+        cfg,
+        service,
+        peer_id.clone(),
+        peer_name,
+        vdisplay.clone(),
+        privacy.clone(),
+        floor,
+        session_id,
+    )
+    .await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
     let still_active = {
         let mut peers = ACTIVE_PEERS.lock().unwrap();
         peers.retain(|(sid, _)| *sid != id);
         peers.iter().any(|(_, p)| p == &peer_id)
     };
-    if !still_active
-        && let Some(vd) = &vdisplay
-    {
-        vd.on_peer_disconnected(&peer_id);
+    if !still_active {
+        privacy.on_peer_disconnected(&peer_id, session_id);
+        if let Some(vd) = &vdisplay {
+            vd.on_peer_disconnected(&peer_id, privacy.protected_display().as_deref());
+        }
     }
     r
 }
@@ -241,7 +261,9 @@ async fn stream(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    privacy: crate::privacy::PrivacyController,
     floor: crate::cc::Floor,
+    session_id: u64,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
@@ -254,6 +276,7 @@ async fn stream(
     if let Some(vd) = &vdisplay {
         vd.on_peer_connected(&peer_id);
     }
+    let privacy_active = privacy.on_peer_connected(&peer_id, session_id);
 
     // Plan §3.7 initial monitor selection (rules 1-6) before capture starts.
     let init_driver_state = match &vdisplay {
@@ -328,7 +351,97 @@ async fn stream(
     }
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
-    let _ = wtx.send(driver_status_msg(init_driver_state));
+    let _ = wtx.send(driver_status_msg(init_driver_state.clone()));
+    let mirror_spec = match vdisp_hello.auto_mode {
+        1 => Some(vdisp_hello.auto_spec),
+        2 => Some(vdisp_hello.saved_spec),
+        // A first connection (`0`) still gets a virtual clone when the host has
+        // a physical desktop. `0` only has to keep its "prompt when headless"
+        // meaning; the mirror branch below requires an existing physical monitor.
+        0 if vdisp_hello.auto_spec.width > 0
+            && vdisp_hello.auto_spec.height > 0
+            && vdisp_hello.auto_spec.hz > 0 =>
+        {
+            Some(vdisp_hello.auto_spec)
+        }
+        _ => None,
+    };
+    if !vdisp_hello.privacy_screen
+        && !privacy_active
+        && !read_only
+        && privacy.protected_display().is_none()
+        && init_driver_state == DriverState::Installed
+        && initial_mons.iter().any(|monitor| !monitor.is_virtual)
+        && let Some(spec) = mirror_spec
+    {
+        // The controller opted into an automatically matched virtual display.
+        // Even with privacy off, stream that virtual output and clone the
+        // primary desktop onto it instead of streaming the physical monitor.
+        match tokio::task::spawn_blocking({
+            let privacy = privacy.clone();
+            let peer_id = peer_id.clone();
+            let peer_name = peer_name.clone();
+            move || privacy.start_mirror(&peer_id, &peer_name, spec, session_id)
+        })
+        .await
+        {
+            Ok(Ok(target_id)) => {
+                crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+            }
+            Ok(Err(error)) => {
+                log!("privacy: mirror-only virtual display could not start: {error:#}");
+                let _ = wtx.send(Msg::Notice {
+                    message: crate::i18n::tr(
+                        "未能建立虚拟屏复制画面，已改用实体显示器",
+                        "Could not start the mirrored virtual display; using the physical monitor",
+                    )
+                    .into(),
+                });
+            }
+            Err(error) => {
+                log!("privacy: mirror-only task failed: {error}");
+            }
+        }
+    }
+    if vdisp_hello.privacy_screen && !privacy_active && !read_only {
+        match tokio::task::spawn_blocking({
+            let privacy = privacy.clone();
+            let peer_id = peer_id.clone();
+            let peer_name = peer_name.clone();
+            move || privacy.enable(&peer_id, &peer_name, Some(vdisp_hello.auto_spec), session_id)
+        })
+        .await
+        {
+            Ok(Ok(target_id)) => {
+                sh.privacy_screen_enabled.store(true, Ordering::Release);
+                crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
+            }
+            Ok(Err(error)) => {
+                let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: format!("{error:#}") });
+            }
+            Err(error) => {
+                let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: format!("internal error: {error}") });
+            }
+        }
+    } else if privacy_active {
+        // A fast reconnect adopts the privacy screen that is still active. The
+        // viewer must learn that it is on, and capture must follow the protected
+        // virtual display instead of falling back to the (now disabled) physical
+        // monitor. Otherwise the host stays lit and the viewer shows a black or
+        // stale desktop.
+        sh.privacy_screen_enabled.store(true, Ordering::Release);
+        if let Some(protected) = privacy.protected_display() {
+            crate::monitors::set_wanted_id(&sh.monitors, Some(protected), true);
+        }
+        let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: privacy.lock_error() });
+    } else if let Some(protected) = privacy.protected_display() {
+        // A previous privacy session was turned off but its mirrored virtual
+        // desktop is still alive during the reconnect grace period. Keep the
+        // viewer on that output instead of falling back to a physical monitor.
+        crate::monitors::set_wanted_id(&sh.monitors, Some(protected), true);
+        let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new() });
+    }
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         std::thread::Builder::new().name("capture".into()).spawn(move || pipeline::run(cfg, tx, sh, info))?
@@ -392,6 +505,7 @@ async fn stream(
     );
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone()));
+    let lock_on_disconnect = Arc::new(AtomicBool::new(vdisp_hello.lock_on_disconnect));
     let result = control_loop(
         recv,
         &sh,
@@ -399,12 +513,28 @@ async fn stream(
         clip.as_deref(),
         &audio_host,
         vdisplay.as_ref(),
+        &privacy,
+        vdisp_hello.auto_spec,
         &peer_id,
         &peer_name,
+        session_id,
         read_only,
         want_windows,
+        lock_on_disconnect.clone(),
     )
     .await;
+    let close_reason = conn.close_reason();
+    let replaced = close_reason
+        .as_ref()
+        .is_some_and(|reason| reason.to_string().contains("replaced"));
+    let viewer_disconnected = close_reason.as_ref().is_some_and(|reason| {
+        matches!(
+            reason,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                if close.error_code.into_inner() == 0 && close.reason.as_ref() == b"viewer disconnected"
+        )
+    });
+    let clean_disconnect = close_reason.is_none() || viewer_disconnected;
     // Close first: writes still waiting on the link (lossless audio) end at once.
     conn.close(0u32.into(), b"bye");
     let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
@@ -417,6 +547,28 @@ async fn stream(
             let _ = h.join();
         }
     }).await;
+    if crate::privacy::should_lock_after_disconnect(
+        lock_on_disconnect.load(Ordering::Acquire),
+        result.is_ok() && clean_disconnect,
+        replaced,
+    ) {
+        if privacy.is_active() {
+            // Lock first, then restore the physical displays, so the user sees
+            // the Windows lock screen immediately instead of a dark panel
+            // until the reconnect grace timer expires.
+            let p = privacy.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                // A fast reconnect replaces this session; the newer session then
+                // owns the same privacy topology and must not be torn down.
+                if let Err(error) = p.disable_for_session(session_id, true) {
+                    log!("privacy disable after disconnect failed: {error:#}");
+                }
+            })
+            .await;
+        } else if let Err(error) = crate::privacy::lock_workstation(service) {
+            log!("lock workstation after disconnect failed: {error:#}");
+        }
+    }
     result
 }
 
@@ -430,6 +582,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
     let mut last: Option<Vec<crate::proto::WindowDesc>> = None;
     let mut sent_icons: HashSet<String> = HashSet::new();
     let mut thumb_hashes: HashMap<u64, u64> = HashMap::new();
+    let mut screen_thumb_hash: Option<u64> = None;
     let mut waited_for_monitors = 0u32;
     let mut cycle: u32 = 0;
     let mut prev_mode: u8 = crate::proto::WIN_WATCH_OFF;
@@ -456,6 +609,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
         let mode = sh.win_watch_mode.load(Ordering::Relaxed);
         if mode == crate::proto::WIN_WATCH_OFF || sh.viewer_away.load(Ordering::Relaxed) {
             prev_mode = crate::proto::WIN_WATCH_OFF;
+            screen_thumb_hash = None;
             wait_or_wake(&sh, Duration::from_millis(500));
             continue;
         }
@@ -492,14 +646,36 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
             }
         }
 
-        // Capture real live window thumbnails only in WIN_WATCH_FULL mode, on first sight,
-        // list change, immediate resume to Hub, or every 2nd cycle (~2.5 s).
-        // Skip while in single-window mode or when viewer paused window watching (e.g. Fullscreen).
+        // Capture the current display for the home card and real live window thumbnails in
+        // WIN_WATCH_FULL mode. hwnd=0 is reserved for the whole selected display.
         let in_focused_stream = sh.target_window.load(Ordering::Relaxed) != 0;
         if mode >= crate::proto::WIN_WATCH_FULL
             && !in_focused_stream
             && (resumed_full || list_changed || cycle % 2 == 0)
         {
+            let selected_name = crate::monitors::current_name(&sh.monitors);
+            let selected = selected_name
+                .as_deref()
+                .and_then(|name| mons.iter().find(|m| m.name == name))
+                .or_else(|| mons.iter().find(|m| m.primary))
+                .or_else(|| mons.first());
+            if let Some(monitor) = selected
+                && let Some(png) = crate::winlist::capture_display_thumb_png(
+                    monitor.x,
+                    monitor.y,
+                    monitor.width,
+                    monitor.height,
+                )
+            {
+                let h = fnv64(&png);
+                if screen_thumb_hash != Some(h) {
+                    screen_thumb_hash = Some(h);
+                    if aux_out.send(Msg::WindowThumb { hwnd: 0, png }).is_err() {
+                        return;
+                    }
+                }
+            }
+
             let live_hwnds: HashSet<u64> = list.iter().map(|w| w.hwnd).collect();
             thumb_hashes.retain(|h, _| live_hwnds.contains(h));
             for win in list.iter().take(24) {
@@ -660,10 +836,14 @@ async fn control_loop(
     clip: Option<&ClipSync>,
     audio_host: &AudioHost,
     vdisplay: Option<&VirtualDisplayManager>,
+    privacy: &crate::privacy::PrivacyController,
+    privacy_spec: crate::proto::VdisplaySpec,
     peer_id: &str,
     peer_name: &str,
+    session_id: u64,
     read_only: bool,
     want_windows: bool,
+    lock_on_disconnect: Arc<AtomicBool>,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
@@ -746,6 +926,52 @@ async fn control_loop(
         };
         let display = *sh.display.lock().unwrap();
         match msg {
+            Msg::SessionSecurity { privacy_screen: enabled, lock_on_disconnect: lock_enabled } => {
+                if read_only {
+                    let _ = wtx.send(Msg::SessionSecurityResult {
+                        ok: false,
+                        message: crate::i18n::tr("只读连接不能更改主机安全选项", "A read-only session cannot change host security options").into(),
+                    });
+                    continue;
+                }
+                lock_on_disconnect.store(lock_enabled, Ordering::Release);
+                let result = if enabled {
+                    privacy.clone().enable(peer_id, peer_name, Some(privacy_spec), session_id).map(|target_id| {
+                        sh.target_window.store(0, Ordering::Release);
+                        sh.privacy_screen_enabled.store(true, Ordering::Release);
+                        crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                    })
+                } else {
+                    privacy.clone().disable_for_session_to_mirror(session_id).map(|(closed, mirror)| {
+                        if closed {
+                            sh.privacy_screen_enabled.store(false, Ordering::Release);
+                            crate::monitors::set_wanted_id(&sh.monitors, mirror, true);
+                        }
+                    })
+                };
+                match result {
+                    Ok(()) => {
+                        let message = if enabled {
+                            crate::i18n::tr("主机屏幕已关闭，远程虚拟屏保持显示", "Host display is off; the remote virtual display remains active")
+                        } else {
+                            crate::i18n::tr("主机隐私屏已关闭", "Host privacy screen disabled")
+                        };
+                        let _ = wtx.send(Msg::SessionSecurityResult { ok: true, message: message.into() });
+                    }
+                    Err(error) => {
+                        let message = crate::i18n::tr("隐私屏未能切换", "Could not change the host privacy screen");
+                        let _ = wtx.send(Msg::SessionSecurityResult {
+                            ok: false,
+                            message: format!("{message}: {error:#}"),
+                        });
+                    }
+                }
+            }
+            Msg::CursorMode { host } => {
+                // Peripheral mode: the viewer draws the Windows pointer, so keep
+                // reporting the real host cursor position right after injection.
+                sh.want_host_cursor.store(host, Ordering::Relaxed);
+            }
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
                 batch_verdict = input_guard.check(ms, recv_ms);
@@ -889,6 +1115,16 @@ async fn control_loop(
                     });
                     continue;
                 };
+                if privacy.is_active() && vd.list().len() <= 1 {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr(
+                            "隐私屏开启期间无法关闭最后一个虚拟屏，请先关闭隐私屏",
+                            "Cannot close the last virtual display while privacy screen is active; disable privacy screen first",
+                        )
+                        .into(),
+                    });
+                    continue;
+                }
                 let res = tokio::task::spawn_blocking(move || vd.close_by_id(&id)).await;
                 match res {
                     Ok(Ok(_)) => {
@@ -954,6 +1190,91 @@ async fn control_loop(
                     }
                 }
             }
+            Msg::SetPrivacyScreen { on } => {
+                if read_only {
+                    let _ = wtx.send(Msg::PrivacyScreenState {
+                        on: privacy.is_active(),
+                        error: crate::i18n::tr("只读连接无法开关隐私屏", "Read-only connection cannot toggle privacy screen").into(),
+                    });
+                    continue;
+                }
+                let p = privacy.clone();
+                let cid = peer_id.to_string();
+                let pname = peer_name.to_string();
+                if on {
+                    let res = tokio::task::spawn_blocking(move || {
+                        p.enable(&cid, &pname, Some(privacy_spec), session_id)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(target_id)) => {
+                            sh.target_window.store(0, Ordering::Release);
+                            sh.privacy_screen_enabled.store(true, Ordering::Release);
+                            crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("{e:#}"),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("internal error: {e}"),
+                            });
+                        }
+                    }
+                } else {
+                    let res = tokio::task::spawn_blocking(move || {
+                        p.disable_for_session_to_mirror(session_id)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok((closed, mirror))) => {
+                            if closed {
+                                sh.target_window.store(0, Ordering::Release);
+                                sh.privacy_screen_enabled.store(false, Ordering::Release);
+                                crate::monitors::set_wanted_id(&sh.monitors, mirror.clone(), true);
+                                let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new() });
+                                let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                                if mirror.is_none() {
+                                    let _ = wtx.send(Msg::PrivacyScreenState {
+                                        on: false,
+                                        error: crate::i18n::tr(
+                                            "隐私屏已关闭，但无法建立虚拟屏复制画面",
+                                            "Privacy screen is off, but the mirrored virtual display could not be established",
+                                        ).into(),
+                                    });
+                                }
+                            } else {
+                                let _ = wtx.send(Msg::PrivacyScreenState {
+                                    on: true,
+                                    error: crate::i18n::tr(
+                                        "隐私屏已由新的连接接管",
+                                        "Privacy screen is owned by a newer connection",
+                                    ).into(),
+                                });
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("{e:#}"),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("internal error: {e}"),
+                            });
+                        }
+                    }
+                }
+            }
             Msg::ReleaseAll => {
                 let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
             }
@@ -1014,6 +1335,76 @@ async fn control_loop(
                     sh.quality_changed.store(true, Ordering::Release);
                 }
             }
+            Msg::DisplayScale { percent } => {
+                let percent = percent.clamp(100, 500);
+                let mut virtual_target = crate::monitors::current_virtual(&sh.monitors);
+                if virtual_target.is_none()
+                    && let Some(protected) = privacy.protected_display()
+                {
+                    virtual_target = vdisplay
+                        .and_then(|manager| manager.list().into_iter().find(|display| display.id == protected));
+                }
+                let display_name = virtual_target
+                    .is_none()
+                    .then(|| crate::monitors::current_name(&sh.monitors))
+                    .flatten();
+                if virtual_target.is_some() || display_name.is_some() {
+                    let result = tokio::task::spawn_blocking(move || {
+                        if let Some(display) = virtual_target {
+                            crate::vdisplay::set_display_dpi_for_target(
+                                display.adapter_luid,
+                                display.target_id,
+                                percent,
+                            )
+                        } else if let Some(name) = display_name {
+                            crate::vdisplay::set_display_dpi(&name, percent)
+                        } else {
+                            DpiApply::Failed
+                        }
+                    })
+                    .await
+                    .unwrap_or(DpiApply::Failed);
+                    match result {
+                        DpiApply::Applied => {
+                            log!("viewer set Windows display scale to {percent}%");
+                            let message = if crate::i18n::is_en() {
+                                format!("Display scaling set to {percent}%")
+                            } else {
+                                format!("显示缩放已设置为 {percent}%")
+                            };
+                            let _ = wtx.send(Msg::Notice { message });
+                        }
+                        DpiApply::Unchanged => {
+                            log!("viewer display scale was already {percent}%");
+                            let message = if crate::i18n::is_en() {
+                                format!("Display scaling is already {percent}%")
+                            } else {
+                                format!("当前已经是 {percent}% 显示缩放")
+                            };
+                            let _ = wtx.send(Msg::Notice { message });
+                        }
+                        DpiApply::Failed => {
+                            let _ = wtx.send(Msg::Notice {
+                                message: crate::i18n::tr(
+                                    "无法修改被控电脑的显示缩放",
+                                    "Could not change the host display scaling",
+                                )
+                                .into(),
+                            });
+                            log!("viewer display scale {percent}% was not applied");
+                        }
+                    }
+                } else {
+                    let _ = wtx.send(Msg::Notice {
+                        message: crate::i18n::tr(
+                            "当前没有可调整缩放的被控显示器",
+                            "There is no host display available for scaling",
+                        )
+                        .into(),
+                    });
+                }
+            }
+            Msg::Notice { .. } => {}
             Msg::SelectMonitor { index } => {
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);

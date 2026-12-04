@@ -24,6 +24,44 @@ class RemoteKeyboardLogicTest {
                 keyCode = KeyEvent.KEYCODE_DEL,
             ),
         )
+        assertTrue(
+            shouldForwardHardwareKeyToRemote(
+                isFullscreen = true,
+                editTextFocused = false,
+                deviceId = 5,
+                hasDevice = true,
+                isVirtualDevice = false,
+                isKeyboardSource = true,
+                flags = 0,
+                keyCode = KeyEvent.KEYCODE_META_LEFT,
+            ),
+        )
+        // A Windows key is still forwarded when the Bluetooth stack omits
+        // SOURCE_KEYBOARD; otherwise Android consumes it for the navigation bar.
+        assertTrue(
+            shouldForwardHardwareKeyToRemote(
+                isFullscreen = true,
+                editTextFocused = false,
+                deviceId = 5,
+                hasDevice = true,
+                isVirtualDevice = false,
+                isKeyboardSource = false,
+                flags = 0,
+                keyCode = KeyEvent.KEYCODE_META_LEFT,
+            ),
+        )
+        assertTrue(
+            shouldForwardHardwareKeyToRemote(
+                isFullscreen = true,
+                editTextFocused = false,
+                deviceId = 5,
+                hasDevice = true,
+                isVirtualDevice = false,
+                isKeyboardSource = true,
+                flags = 0,
+                keyCode = KeyEvent.KEYCODE_HOME,
+            ),
+        )
         // Draft EditText holds focus -> never steal Backspace or typing from local draft.
         assertFalse(
             shouldForwardHardwareKeyToRemote(

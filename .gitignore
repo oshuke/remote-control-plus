@@ -15,6 +15,8 @@ target/
 
 # Local release output
 /dist/
+/apk-releases/
+/HANDOVER.md
 
 # Local scratch build dirs
 /target-*/

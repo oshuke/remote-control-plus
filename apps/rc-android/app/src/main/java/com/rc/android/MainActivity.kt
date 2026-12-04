@@ -2,16 +2,25 @@ package com.rc.android
 
 import android.Manifest
 import android.content.pm.ActivityInfo
+import android.content.Intent
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Build
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
+import android.hardware.input.InputManager
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.EditText
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -35,18 +44,26 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextField
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,40 +74,137 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.model.AppLayer
+import com.rc.android.model.HINT_LOCKED
+import com.rc.android.model.ScreenOrientationPolicy
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.backLeavesAtOnce
+import com.rc.android.model.orientationPolicyForLayer
 import com.rc.android.state.RcViewModel
+import com.rc.android.state.RemoteKeyFilterBridge
 import com.rc.android.ui.CreateVirtualDisplayOverlay
 import com.rc.android.ui.DevicesScreen
 import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
+import com.rc.android.ui.HardwareMouseMapper
+import com.rc.android.ui.HardwarePointerSink
+import com.rc.android.ui.HardwareTouchpadTracker
+import com.rc.android.ui.MouseMotion
+import com.rc.android.ui.MouseTextTarget
+import com.rc.android.ui.TEXT_POINTER_DURATION_MS
+import com.rc.android.ui.isHardwareMouseSource
+import com.rc.android.ui.isPeripheralInputDevice
+import com.rc.android.ui.hardwareWheelDelta
 import com.rc.android.ui.HubScreen
 import com.rc.android.ui.QrScannerScreen
 import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
 import com.rc.android.ui.SettingsScreen
+import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.liquidPress
 import com.rc.android.ui.resolveRcStrings
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val vm: RcViewModel by viewModels()
+    private var hardwareMouseMapper: HardwareMouseMapper? = null
+    private var hardwarePointerSink: HardwarePointerSink? = null
+    private var mouseTextTarget by mutableStateOf<MouseTextTarget?>(null)
+    private val mouseMotion = MouseMotion(
+        onMove = { x, y -> vm.sendMouseMove(x, y) },
+        onButton = { button, down -> vm.sendMouseButton(button, down) },
+        onWheel = { delta, horizontal -> vm.sendWheel(delta, horizontal) },
+    )
+    private val hardwareTouchpad = HardwareTouchpadTracker(
+        onMove = { dx, dy ->
+            if (hardwarePointerSink?.moveBy(dx.toFloat(), dy.toFloat()) != true) {
+                vm.sendMouseDelta(dx, dy)
+            }
+        },
+        onButton = { button, down -> vm.sendMouseButton(button, down) },
+        onWheel = { delta, horizontal -> vm.sendWheel(delta, horizontal) },
+    )
+    private val inputManager by lazy { getSystemService(INPUT_SERVICE) as InputManager }
+    private val peripheralDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = refreshPeripheralDevices()
+        override fun onInputDeviceRemoved(deviceId: Int) = refreshPeripheralDevices()
+        override fun onInputDeviceChanged(deviceId: Int) = refreshPeripheralDevices()
+    }
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private var fingerprintUnlockPassword = ""
+    private var biometricSavesPassword = false
+    private val fingerprintCallback = object : BiometricPrompt.AuthenticationCallback() {
+        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+            if (biometricSavesPassword) {
+                vm.completeFingerprintSetup(biometricOk = true)
+            } else {
+                vm.completeFingerprintUnlock(biometricOk = true, locked = true)
+            }
+        }
+
+        override fun onAuthenticationFailed() {
+            // A single non-matching finger does not end BiometricPrompt:
+            // Android keeps it open so the user can retry. Do not discard the
+            // pending password here; only onAuthenticationError terminates the
+            // setup/unlock attempt.
+        }
+
+        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+            if (biometricSavesPassword) {
+                vm.completeFingerprintSetup(biometricOk = false)
+            } else {
+                vm.completeFingerprintUnlock(biometricOk = false, locked = true)
+            }
+        }
+    }
+
+    private fun showFingerprintPrompt(subtitle: String, savesPassword: Boolean = false) {
+        val canAuthenticate = BiometricManager.from(this).canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG,
+        )
+        Log.i(
+            "RcFingerprint",
+            "show prompt savesPassword=$savesPassword canAuthenticate=$canAuthenticate",
+        )
+        if (canAuthenticate != BiometricManager.BIOMETRIC_SUCCESS) {
+            vm.showToast(com.rc.android.ui.resolveRcStrings(vm.ui.value.appLanguage).fingerprintUnavailable)
+            if (savesPassword) vm.completeFingerprintSetup(biometricOk = false)
+            else vm.completeFingerprintUnlock(biometricOk = false, locked = true)
+            return
+        }
+        biometricSavesPassword = savesPassword
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            fingerprintCallback,
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(
+                com.rc.android.ui.resolveRcStrings(vm.ui.value.appLanguage).fingerprintUnlockTitle,
+            )
+            .setSubtitle(subtitle)
+            .setNegativeButtonText(getString(android.R.string.cancel))
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+        prompt.authenticate(info)
+    }
 
     @OptIn(ExperimentalAnimationApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(
                 android.graphics.Color.TRANSPARENT,
@@ -102,6 +216,7 @@ class MainActivity : ComponentActivity() {
             ),
         )
         vm.ensureInitialized(this)
+        RemoteKeyFilterBridge.handler = { event -> handleFullscreenHardwareKey(event) }
         // The "正在控制 X" notification (its 断开 button) needs this on Android 13+.
         vm.askNotificationPermission = {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -129,16 +244,30 @@ class MainActivity : ComponentActivity() {
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
+            var exitConfirmationOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
-
-            LaunchedEffect(state.layer) {
-                if (state.layer == AppLayer.Devices) {
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                }
+            val sessionLiveForExit = state.sessionPhase == SessionPhase.Connecting ||
+                state.sessionPhase == SessionPhase.WaitingConsent ||
+                state.sessionPhase == SessionPhase.Connected ||
+                state.sessionPhase == SessionPhase.Paused
+            LaunchedEffect(state.layer, state.sessionPhase) {
+                if (state.layer == AppLayer.Devices) exitConfirmationOpen = false
+                RemoteKeyFilterBridge.fullscreenActive = state.layer == AppLayer.Fullscreen &&
+                    sessionLiveForExit
             }
 
             LaunchedEffect(state.layer, state.sessionPhase, config.orientation, config.smallestScreenWidthDp, isDark, qrScannerOpen) {
+                requestedOrientation = when (orientationPolicyForLayer(state.layer)) {
+                    ScreenOrientationPolicy.FollowDevice ->
+                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    ScreenOrientationPolicy.Landscape ->
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
                 applySystemBars(state.layer, isDark || qrScannerOpen)
+                if (state.layer != AppLayer.Fullscreen) {
+                    mouseMotion.reset()
+                    mouseTextTarget = null
+                }
                 if (state.layer != AppLayer.Fullscreen) {
                     fullscreenMenuOpen = false
                 }
@@ -146,6 +275,10 @@ class MainActivity : ComponentActivity() {
                     state.sessionPhase == SessionPhase.WaitingConsent ||
                     state.sessionPhase == SessionPhase.Connected ||
                     state.sessionPhase == SessionPhase.Paused
+                if (state.layer != AppLayer.Devices && liveSession) {
+                    val (screenWidth, screenHeight) = currentScreenPixels()
+                    vm.updatePhoneDisplaySpec(screenWidth, screenHeight, currentScreenHz())
+                }
                 if (state.layer != AppLayer.Devices && liveSession) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
@@ -158,21 +291,19 @@ class MainActivity : ComponentActivity() {
                     AppLayer.Fullscreen -> {
                         if (fullscreenMenuOpen) {
                             fullscreenMenuOpen = false
+                        } else if (exitConfirmationOpen) {
+                            exitConfirmationOpen = false
                         } else {
-                            vm.returnToHub()
+                            exitConfirmationOpen = true
                         }
                     }
                     AppLayer.Hub -> {
-                        val now = System.currentTimeMillis()
-                        if (state.sessionPhase.backLeavesAtOnce()) {
-                            lastHubBackMs = 0L
-                            vm.disconnectAndReturnToDevices()
-                        } else if (now - lastHubBackMs <= 2_500L) {
-                            lastHubBackMs = 0L
-                            vm.disconnectAndReturnToDevices()
+                        if (exitConfirmationOpen) {
+                            exitConfirmationOpen = false
+                        } else if (sessionLiveForExit) {
+                            exitConfirmationOpen = true
                         } else {
-                            lastHubBackMs = now
-                            vm.showToast(strings.toastBackAgain)
+                            vm.disconnectAndReturnToDevices()
                         }
                     }
                     AppLayer.Devices -> {}
@@ -222,9 +353,9 @@ class MainActivity : ComponentActivity() {
                                         !(qrTransition.currentState && qrTransition.targetState)
                                 DevicesScreen(
                                     state = state,
+                                    deviceHomeSnapshots = state.deviceHomeSnapshots,
                                     onOpenSettings = { settingsOpen = true },
                                     onRefreshScan = { vm.triggerScan(this@MainActivity) },
-                                    onToggleOrientation = { toggleOrientation() },
                                     onPasteCode = { vm.pasteCode(it) },
                                     onClearPasteFeedback = { vm.clearPasteFeedback() },
                                     onOpenScanner = { qrScannerOpen = true },
@@ -240,6 +371,10 @@ class MainActivity : ComponentActivity() {
                                     onCancelRemember = { vm.cancelRemember(it.id) },
                                     onForgetDevice = { vm.forgetDevice(it.id) },
                                     onRenameDevice = { dev, alias -> vm.renameDevice(dev.id, alias) },
+                                    onSetDeviceUnlockPassword = { dev, password ->
+                                        vm.beginFingerprintSetup(dev.id, password)
+                                    },
+                                    onClearDeviceUnlockPassword = { vm.clearFingerprintUnlock(it.id) },
                                     onRetryDevice = {
                                         vm.retryDevice(it.id)
                                         vm.showToast(strings.toastRechecking)
@@ -251,6 +386,7 @@ class MainActivity : ComponentActivity() {
                                     exit = fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { it / 3 },
                                 ) {
                                     SettingsScreen(
+                                        localDeviceId = state.localDeviceId,
                                         customName = state.customName,
                                         modelName = state.modelName,
                                         maxNameLen = RcViewModel.MAX_NAME_LEN,
@@ -264,6 +400,10 @@ class MainActivity : ComponentActivity() {
                                         networkCheck = state.networkCheck,
                                         onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
                                         onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
+                                        privacyScreenEnabled = state.privacyScreenEnabled,
+                                        onSetPrivacyScreenEnabled = { vm.setPrivacyScreenEnabled(it) },
+                                        lockOnDisconnectEnabled = state.lockOnDisconnectEnabled,
+                                        onSetLockOnDisconnectEnabled = { vm.setLockOnDisconnectEnabled(it) },
                                         version = updater.currentVersion,
                                         update = updatePhase,
                                         onCheckUpdate = { updater.check() },
@@ -299,7 +439,10 @@ class MainActivity : ComponentActivity() {
                                 HubScreen(
                                     state = state,
                                     liveStats = liveStats,
-                                    onBackToDevices = { vm.disconnectAndReturnToDevices() },
+                                    onBackToDevices = {
+                                        if (sessionLiveForExit) exitConfirmationOpen = true
+                                        else vm.disconnectAndReturnToDevices()
+                                    },
                                     onEnterFullscreen = { vm.enterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
@@ -310,7 +453,6 @@ class MainActivity : ComponentActivity() {
                                         val (w, h) = currentScreenPixels()
                                         vm.reconnectActive(w, h, currentScreenHz())
                                     },
-                                    onToggleOrientation = { toggleOrientation() },
                                     onSurfaceReady = { vm.attachSurface(it) },
                                     onSurfaceDestroyed = { vm.detachSurface(it) },
                                 )
@@ -326,7 +468,6 @@ class MainActivity : ComponentActivity() {
                                     onMenuExpandedChange = { fullscreenMenuOpen = it },
                                     onReturnToHub = { vm.returnToHub() },
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
-                                    onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onUpdateQuality = { vm.setQuality(it) },
                                     onToggleAudioEnabled = { vm.toggleAudioEnabled() },
@@ -339,10 +480,20 @@ class MainActivity : ComponentActivity() {
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
+                                    onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
+                                    onRegisterHardwareMouseMapper = { hardwareMouseMapper = it },
+                                    onRegisterHardwarePointerSink = { hardwarePointerSink = it },
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
                                     onWheel = { d, h -> vm.sendWheel(d, h) },
+                                    onExternalPointerEvent = { event -> handleFullscreenExternalMouse(event) },
+                                    mouseTextTarget = mouseTextTarget,
+                                    onExternalKeyEvent = { event -> handleFullscreenHardwareKey(event) },
+                                    onOpenSystemKeyFilterSettings = {
+                                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                    },
+                                    externalMouseAvailable = state.externalMouseAvailable,
                                     onSendText = { vm.sendText(it) },
                                     onSendKey = { scan, down -> vm.sendKey(scan, down) },
                                     onTapKey = { vm.tapKey(it) },
@@ -352,6 +503,135 @@ class MainActivity : ComponentActivity() {
                                     onSurfaceDestroyed = { vm.detachSurface(it) },
                                 )
                             }
+                        }
+                    }
+
+                    if (exitConfirmationOpen && state.layer != AppLayer.Devices) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x99000000))
+                                .clickable(
+                                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                    indication = null,
+                                ) { exitConfirmationOpen = false },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                FloatingGlass(
+                                    cornerRadius = 18.dp,
+                                    darkOverlay = true,
+                                    modifier = Modifier
+                                        .widthIn(max = 340.dp)
+                                        .fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(20.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        Text(strings.exitRemoteTitle, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                        Text(strings.exitRemoteMessage, color = Color(0xFFE7E7EC), fontSize = 14.sp)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    exitConfirmationOpen = false
+                                                    vm.temporarilyLeaveSession()
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                Text(strings.exitRemoteStay)
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    exitConfirmationOpen = false
+                                                    vm.disconnectAndReturnToDevices()
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
+                                            ) {
+                                                Text(strings.exitRemoteLeave)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.fingerprintUnlockPrompt && state.layer != AppLayer.Devices) {
+                        val s = strings
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x99000000)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            FloatingGlass(
+                                cornerRadius = 18.dp,
+                                darkOverlay = true,
+                                modifier = Modifier.padding(24.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(20.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Text(s.fingerprintUnlockTitle, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                    Text(s.fingerprintUnlockMessage, color = Color(0xFFE7E7EC), fontSize = 14.sp)
+                                    TextField(
+                                        value = fingerprintUnlockPassword,
+                                        onValueChange = { fingerprintUnlockPassword = it },
+                                        label = { Text(s.fingerprintPasswordHint) },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                fingerprintUnlockPassword = ""
+                                                vm.dismissFingerprintUnlockPrompt()
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(s.fingerprintSkip)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                val password = fingerprintUnlockPassword
+                                                fingerprintUnlockPassword = ""
+                                                vm.enableFingerprintUnlock(password)
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(s.fingerprintEnable)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.fingerprintSetupRequest > 0L) {
+                        LaunchedEffect(state.fingerprintSetupRequest) {
+                            showFingerprintPrompt(
+                                com.rc.android.ui.resolveRcStrings(state.appLanguage).fingerprintSavePrompt,
+                                savesPassword = true,
+                            )
+                        }
+                    }
+
+                    if (state.fingerprintUnlockEnabled && state.fingerprintPasswordReady &&
+                        state.hintCode == HINT_LOCKED && state.layer != AppLayer.Devices
+                    ) {
+                        LaunchedEffect(state.hintCode, state.activeDevice?.id) {
+                            showFingerprintPrompt(
+                                com.rc.android.ui.resolveRcStrings(state.appLanguage).fingerprintPrompt,
+                            )
                         }
                     }
 
@@ -496,10 +776,52 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        vm.cancelTemporaryLeave()
         // Also scans the LAN; computers waiting out a redial backoff are tried now.
         vm.onForeground(this)
         vm.updater(this).onResume()
+        inputManager.registerInputDeviceListener(peripheralDeviceListener, null)
+        refreshPeripheralDevices()
         applySystemBars(vm.ui.value.layer, isEffectiveDark())
+    }
+
+    override fun onDestroy() {
+        RemoteKeyFilterBridge.fullscreenActive = false
+        if (RemoteKeyFilterBridge.handler != null) {
+            RemoteKeyFilterBridge.handler = null
+        }
+        super.onDestroy()
+    }
+
+    override fun onPause() {
+        inputManager.unregisterInputDeviceListener(peripheralDeviceListener)
+        super.onPause()
+    }
+
+    private fun refreshPeripheralDevices() {
+        val attached = inputManager.inputDeviceIds.any { id ->
+            val device = InputDevice.getDevice(id) ?: return@any false
+            isPeripheralInputDevice(
+                name = device.name,
+                sources = device.sources,
+                isVirtual = device.isVirtual,
+                deviceId = device.id,
+                hasAlphabeticKeys = device
+                    .hasKeys(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_SPACE)
+                    .all { it },
+            )
+        }
+        val mouseAttached = inputManager.inputDeviceIds.any { id ->
+            val device = InputDevice.getDevice(id) ?: return@any false
+            isPeripheralInputDevice(
+                name = device.name,
+                sources = device.sources,
+                isVirtual = device.isVirtual,
+                deviceId = device.id,
+                hasAlphabeticKeys = true,
+            ) && isHardwareMouseSource(device.sources)
+        }
+        vm.onExternalInputAvailabilityChanged(attached, mouseAttached)
     }
 
     override fun onStop() {
@@ -514,38 +836,126 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) {
             applySystemBars(vm.ui.value.layer, isEffectiveDark())
         } else {
+            mouseMotion.reset()
+            mouseTextTarget = null
             vm.releaseAllInput()
         }
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_SCROLL -> {
-                    val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
-                    val h = (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).toInt()
-                    if (v != 0) vm.sendWheel(v, horizontal = false)
-                    if (h != 0) vm.sendWheel(h, horizontal = true)
-                    return true
-                }
-                MotionEvent.ACTION_HOVER_MOVE -> {
-                    val rx = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
-                    val ry = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
-                    if (rx != 0f || ry != 0f) {
-                        vm.sendMouseDelta(rx.toInt(), ry.toInt())
-                        return true
-                    }
-                }
-            }
-        }
+        if (handleFullscreenExternalMouse(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
 
+    private fun handleFullscreenExternalMouse(ev: MotionEvent): Boolean {
+        if (vm.ui.value.layer != AppLayer.Fullscreen ||
+            !ev.isFromSource(InputDevice.SOURCE_MOUSE)
+        ) return false
+
+        val action = ev.actionMasked
+        val local = Offset(ev.rawX, ev.rawY)
+        val textTarget = mouseTextTarget
+        if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_SCROLL ||
+            (textTarget != null && (action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_MOVE) &&
+                (local - textTarget.local).getDistanceSquared() > 16f)
+        ) {
+            mouseTextTarget = null
+        }
+        when (action) {
+            MotionEvent.ACTION_CANCEL -> {
+                mouseMotion.reset()
+                mouseTextTarget = null
+                vm.releaseAllInput()
+                return true
+            }
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_SCROLL,
+            -> {
+                val scroll = action == MotionEvent.ACTION_SCROLL
+                val press = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS
+                val primary = if (ev.actionButton != 0) ev.actionButton == MotionEvent.BUTTON_PRIMARY
+                    else ev.buttonState == 0 || ev.buttonState == MotionEvent.BUTTON_PRIMARY
+                if (press) mouseTextTarget = null
+                mouseMotion.handle(
+                    action = action,
+                    buttonState = ev.buttonState,
+                    actionButton = ev.actionButton,
+                    vertical = if (scroll) hardwareWheelDelta(ev.getAxisValue(MotionEvent.AXIS_VSCROLL)) else 0,
+                    horizontal = if (scroll) hardwareWheelDelta(ev.getAxisValue(MotionEvent.AXIS_HSCROLL)) else 0,
+                ) { clampToStream ->
+                    hardwareMouseMapper?.invoke(local.x, local.y, clampToStream)?.also { (x, y) ->
+                        if (press && primary) {
+                            mouseTextTarget = MouseTextTarget(local, Offset(x, y), SystemClock.uptimeMillis() + TEXT_POINTER_DURATION_MS)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (vm.ui.value.layer == AppLayer.Fullscreen &&
+            ev.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+        ) {
+            val count = ev.pointerCount.coerceAtLeast(1)
+            var sx = 0f
+            var sy = 0f
+            var sampled = 0
+            for (i in 0 until count) {
+                if (ev.actionMasked == MotionEvent.ACTION_POINTER_UP && i == ev.actionIndex) continue
+                sx += ev.getX(i)
+                sy += ev.getY(i)
+                sampled++
+            }
+            if (sampled == 0) {
+                sx = ev.x
+                sy = ev.y
+                sampled = 1
+            }
+            hardwareTouchpad.handle(
+                action = ev.actionMasked,
+                pointerCount = sampled,
+                x = sx / sampled,
+                y = sy / sampled,
+                buttonState = ev.buttonState,
+                actionButton = ev.actionButton,
+                nowMs = SystemClock.uptimeMillis(),
+            )
+            if (ev.actionMasked == MotionEvent.ACTION_CANCEL) vm.releaseAllInput()
+            return true
+        }
+        if (handleFullscreenExternalMouse(ev)) return true
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val layer = vm.ui.value.layer
+        if (layer == AppLayer.Fullscreen && event.action == KeyEvent.ACTION_DOWN &&
+            event.keyCode in setOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_TAB)
+        ) mouseTextTarget = null
+        if (layer == AppLayer.Fullscreen && handleFullscreenHardwareKey(event)) {
+            return true
+        }
+        val remoteLive = vm.ui.value.activeDevice != null &&
+            (vm.ui.value.sessionPhase == SessionPhase.Connected ||
+                vm.ui.value.sessionPhase == SessionPhase.Paused)
+        // The Meta/Windows key is sometimes stripped of its keyboard source or
+        // reports deviceId 0 by Bluetooth stacks. Consume it explicitly before
+        // Android's navigation layer sees it, while the video layer owns focus.
+        if (forwardWindowsShellKey(event, remoteLive)) {
+            return true
+        }
         val device = event.device
         if (com.rc.android.ui.shouldForwardHardwareKeyToRemote(
-                isFullscreen = vm.ui.value.layer == AppLayer.Fullscreen,
-                editTextFocused = currentFocus is EditText,
+            isFullscreen = layer == AppLayer.Fullscreen,
+                editTextFocused = isTextEditorFocused(),
                 deviceId = event.deviceId,
                 hasDevice = device != null,
                 isVirtualDevice = device?.isVirtual ?: true,
@@ -554,7 +964,7 @@ class MainActivity : ComponentActivity() {
                 keyCode = event.keyCode,
             )
         ) {
-            val scan = androidKeyToWindowsScan(event.keyCode)
+            val scan = com.rc.android.ui.androidKeyToWindowsScan(event.keyCode)
             if (scan != 0) {
                 when (event.action) {
                     KeyEvent.ACTION_DOWN -> {
@@ -571,90 +981,107 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun androidKeyToWindowsScan(keyCode: Int): Int = when (keyCode) {
-        KeyEvent.KEYCODE_ESCAPE -> 0x01
-        KeyEvent.KEYCODE_1 -> 0x02
-        KeyEvent.KEYCODE_2 -> 0x03
-        KeyEvent.KEYCODE_3 -> 0x04
-        KeyEvent.KEYCODE_4 -> 0x05
-        KeyEvent.KEYCODE_5 -> 0x06
-        KeyEvent.KEYCODE_6 -> 0x07
-        KeyEvent.KEYCODE_7 -> 0x08
-        KeyEvent.KEYCODE_8 -> 0x09
-        KeyEvent.KEYCODE_9 -> 0x0A
-        KeyEvent.KEYCODE_0 -> 0x0B
-        KeyEvent.KEYCODE_MINUS -> 0x0C
-        KeyEvent.KEYCODE_EQUALS -> 0x0D
-        KeyEvent.KEYCODE_DEL -> 0x0E
-        KeyEvent.KEYCODE_TAB -> 0x0F
-        KeyEvent.KEYCODE_Q -> 0x10
-        KeyEvent.KEYCODE_W -> 0x11
-        KeyEvent.KEYCODE_E -> 0x12
-        KeyEvent.KEYCODE_R -> 0x13
-        KeyEvent.KEYCODE_T -> 0x14
-        KeyEvent.KEYCODE_Y -> 0x15
-        KeyEvent.KEYCODE_U -> 0x16
-        KeyEvent.KEYCODE_I -> 0x17
-        KeyEvent.KEYCODE_O -> 0x18
-        KeyEvent.KEYCODE_P -> 0x19
-        KeyEvent.KEYCODE_LEFT_BRACKET -> 0x1A
-        KeyEvent.KEYCODE_RIGHT_BRACKET -> 0x1B
-        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x1C
-        KeyEvent.KEYCODE_CTRL_LEFT -> 0x1D
-        KeyEvent.KEYCODE_A -> 0x1E
-        KeyEvent.KEYCODE_S -> 0x1F
-        KeyEvent.KEYCODE_D -> 0x20
-        KeyEvent.KEYCODE_F -> 0x21
-        KeyEvent.KEYCODE_G -> 0x22
-        KeyEvent.KEYCODE_H -> 0x23
-        KeyEvent.KEYCODE_J -> 0x24
-        KeyEvent.KEYCODE_K -> 0x25
-        KeyEvent.KEYCODE_L -> 0x26
-        KeyEvent.KEYCODE_SEMICOLON -> 0x27
-        KeyEvent.KEYCODE_APOSTROPHE -> 0x28
-        KeyEvent.KEYCODE_GRAVE -> 0x29
-        KeyEvent.KEYCODE_SHIFT_LEFT -> 0x2A
-        KeyEvent.KEYCODE_BACKSLASH -> 0x2B
-        KeyEvent.KEYCODE_Z -> 0x2C
-        KeyEvent.KEYCODE_X -> 0x2D
-        KeyEvent.KEYCODE_C -> 0x2E
-        KeyEvent.KEYCODE_V -> 0x2F
-        KeyEvent.KEYCODE_B -> 0x30
-        KeyEvent.KEYCODE_N -> 0x31
-        KeyEvent.KEYCODE_M -> 0x32
-        KeyEvent.KEYCODE_COMMA -> 0x33
-        KeyEvent.KEYCODE_PERIOD -> 0x34
-        KeyEvent.KEYCODE_SLASH -> 0x35
-        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x36
-        KeyEvent.KEYCODE_ALT_LEFT -> 0x38
-        KeyEvent.KEYCODE_SPACE -> 0x39
-        KeyEvent.KEYCODE_CAPS_LOCK -> 0x3A
-        KeyEvent.KEYCODE_F1 -> 0x3B
-        KeyEvent.KEYCODE_F2 -> 0x3C
-        KeyEvent.KEYCODE_F3 -> 0x3D
-        KeyEvent.KEYCODE_F4 -> 0x3E
-        KeyEvent.KEYCODE_F5 -> 0x3F
-        KeyEvent.KEYCODE_F6 -> 0x40
-        KeyEvent.KEYCODE_F7 -> 0x41
-        KeyEvent.KEYCODE_F8 -> 0x42
-        KeyEvent.KEYCODE_F9 -> 0x43
-        KeyEvent.KEYCODE_F10 -> 0x44
-        KeyEvent.KEYCODE_F11 -> 0x57
-        KeyEvent.KEYCODE_F12 -> 0x58
-        KeyEvent.KEYCODE_CTRL_RIGHT -> 0xE01D
-        KeyEvent.KEYCODE_ALT_RIGHT -> 0xE038
-        KeyEvent.KEYCODE_META_LEFT -> 0xE05B
-        KeyEvent.KEYCODE_DPAD_UP -> 0xE048
-        KeyEvent.KEYCODE_DPAD_DOWN -> 0xE050
-        KeyEvent.KEYCODE_DPAD_LEFT -> 0xE04B
-        KeyEvent.KEYCODE_DPAD_RIGHT -> 0xE04D
-        KeyEvent.KEYCODE_MOVE_HOME -> 0xE047
-        KeyEvent.KEYCODE_MOVE_END -> 0xE04F
-        KeyEvent.KEYCODE_PAGE_UP -> 0xE049
-        KeyEvent.KEYCODE_PAGE_DOWN -> 0xE051
-        KeyEvent.KEYCODE_INSERT -> 0xE052
-        KeyEvent.KEYCODE_FORWARD_DEL -> 0xE053
-        else -> 0
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (vm.ui.value.layer == AppLayer.Fullscreen && handleFullscreenHardwareKey(event)) return true
+        val remoteLive = vm.ui.value.activeDevice != null &&
+            (vm.ui.value.sessionPhase == SessionPhase.Connected ||
+                vm.ui.value.sessionPhase == SessionPhase.Paused)
+        if (forwardWindowsShellKey(event, remoteLive)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (vm.ui.value.layer == AppLayer.Fullscreen && handleFullscreenHardwareKey(event)) return true
+        val remoteLive = vm.ui.value.activeDevice != null &&
+            (vm.ui.value.sessionPhase == SessionPhase.Connected ||
+                vm.ui.value.sessionPhase == SessionPhase.Paused)
+        if (forwardWindowsShellKey(event, remoteLive)) return true
+        return super.onKeyUp(keyCode, event)
+    }
+
+    override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
+        if (vm.ui.value.layer == AppLayer.Fullscreen && handleFullscreenHardwareKey(event)) return true
+        val remoteLive = vm.ui.value.activeDevice != null &&
+            (vm.ui.value.sessionPhase == SessionPhase.Connected ||
+                vm.ui.value.sessionPhase == SessionPhase.Paused)
+        if (forwardWindowsShellKey(event, remoteLive)) return true
+        return super.onKeyShortcut(keyCode, event)
+    }
+
+    private fun isTextEditorFocused(): Boolean =
+        currentFocus?.onCheckIsTextEditor() == true
+
+    private fun handleFullscreenHardwareKey(event: KeyEvent): Boolean {
+        if (vm.ui.value.layer != AppLayer.Fullscreen) return false
+        val remoteLive = vm.ui.value.activeDevice != null &&
+            (vm.ui.value.sessionPhase == SessionPhase.Connected ||
+                vm.ui.value.sessionPhase == SessionPhase.Paused)
+        if (!remoteLive) return false
+        if (forwardWindowsShellKey(event, remoteLive)) return true
+        val device = event.device
+        if (!com.rc.android.ui.shouldForwardHardwareKeyToRemote(
+                isFullscreen = true,
+                editTextFocused = isTextEditorFocused(),
+                deviceId = event.deviceId,
+                hasDevice = device != null,
+                isVirtualDevice = device?.isVirtual ?: true,
+                isKeyboardSource = event.isFromSource(InputDevice.SOURCE_KEYBOARD),
+                flags = event.flags,
+                keyCode = event.keyCode,
+            )
+        ) return false
+        val scan = com.rc.android.ui.androidKeyToWindowsScan(event.keyCode)
+        if (scan == 0) return false
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> vm.sendKey(scan, true)
+            KeyEvent.ACTION_UP -> vm.sendKey(scan, false)
+            else -> return false
+        }
+        return true
+    }
+
+    private fun forwardWindowsShellKey(
+        event: KeyEvent,
+        remoteLive: Boolean,
+    ): Boolean {
+        if (!remoteLive) return false
+        val device = event.device
+        // Some Bluetooth stacks strip SOURCE_KEYBOARD from the event, so a
+        // non-virtual device is the reliable signal for "this is not the
+        // on-screen keyboard". Likewise, do not reject FLAG_SOFT_KEYBOARD
+        // here: a few OEM HID stacks tag an external keyboard that way, and
+        // a Windows/Meta key cannot come from an ordinary soft keyboard.
+        val externalKeyboard = (device != null && !device.isVirtual) || event.deviceId > 0
+        val scan = com.rc.android.ui.windowsShellKeyScan(
+            event.keyCode,
+            event.scanCode,
+            externalKeyboard,
+        )
+        if (scan == 0) return false
+        // Keep ordinary hardware typing inside the local draft field, but a
+        // Windows key must always belong to the remote desktop. Otherwise a
+        // focused Compose/EditText can let Android's dock/navigation handler
+        // consume it before the host receives the scan code.
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            Log.i(
+                "RcInput",
+                "forward Windows key keyCode=${event.keyCode} scan=${event.scanCode} " +
+                    "source=${event.source} flags=${event.flags} " +
+                    "device=${device?.name} virtual=${device?.isVirtual} " +
+                    "external=$externalKeyboard",
+            )
+        }
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> vm.sendKey(scan, true)
+            KeyEvent.ACTION_UP -> vm.sendKey(scan, false)
+            else -> return false
+        }
+        // Some Android builds flash the navigation bar on a Meta key before
+        // the app sees it. Keep the current immersive state after forwarding.
+        window.decorView.post {
+            applySystemBars(vm.ui.value.layer, isEffectiveDark())
+        }
+        return true
     }
 
     private fun currentScreenPixels(): Pair<Int, Int> {
@@ -671,15 +1098,6 @@ class MainActivity : ComponentActivity() {
         val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else null
         val hz = disp?.refreshRate ?: @Suppress("DEPRECATION") windowManager.defaultDisplay?.refreshRate ?: 60f
         return kotlin.math.round(hz).toInt().coerceIn(60, 240)
-    }
-
-    private fun toggleOrientation() {
-        val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        requestedOrientation = if (isLand) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
     }
 
     private fun applySystemBars(layer: AppLayer, isDark: Boolean) {

@@ -141,7 +141,7 @@ class AppUpdater(context: Context) {
                         disconnect()
                     }
                 }
-                // Shared release manifest (`latest.json`): the PC reads the top level, the
+                // Plus release manifest (`latest-plus.json`): the PC reads the top level, the
                 // phone reads its own `android` section.
                 val root = JSONObject(text)
                 val j = root.optJSONObject("android") ?: throw IllegalStateException("no android entry")
@@ -230,7 +230,7 @@ class AppUpdater(context: Context) {
         return certs.orEmpty().map { s -> md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) } }.toSet()
     }
 
-    private fun apkFile(m: UpdateManifest) = File(dir, "remote-control-${m.code}.apk")
+    private fun apkFile(m: UpdateManifest) = File(dir, "remote-control-plus-${m.code}.apk")
 
     private fun readyFileFor(m: UpdateManifest): File? {
         val f = apkFile(m)
@@ -251,7 +251,7 @@ class AppUpdater(context: Context) {
     /** Drop downloaded APKs that are already installed (or older). */
     private fun cleanupOld() {
         dir.listFiles()?.forEach { f ->
-            val code = f.name.removePrefix("remote-control-").removeSuffix(".apk").toLongOrNull()
+            val code = f.name.removePrefix("remote-control-plus-").removeSuffix(".apk").toLongOrNull()
             if (f.name == "download.part" || (code != null && code <= currentCode)) f.delete()
         }
     }
@@ -261,7 +261,7 @@ class AppUpdater(context: Context) {
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "remote-control-android/$currentVersion")
+            setRequestProperty("User-Agent", "remote-control-plus-android/$currentVersion")
             setRequestProperty("Cache-Control", "no-cache")
         }
 

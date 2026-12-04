@@ -674,7 +674,7 @@ impl Backend {
             return Ok(Backend { sh });
         }
         let s3 = sh.clone();
-        let pipe = format!(r"\\.\pipe\remote-control-node-s{}", my_session());
+        let pipe = format!(r"\\.\pipe\remote-control-plus-node-s{}", my_session());
         std::thread::Builder::new().name("lobby-pipe".into()).spawn(move || {
             let b = Backend { sh: s3 };
             let r = crate::pipe::serve(&pipe, crate::pipe::Access::Owner, move |req| {

@@ -18,6 +18,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
@@ -65,7 +67,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
@@ -89,6 +94,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -104,6 +110,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -111,6 +118,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.DeviceItem
+import com.rc.android.model.DeviceHomeSnapshot
 import com.rc.android.model.RcUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -119,8 +127,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun DevicesScreen(
     state: RcUiState,
+    deviceHomeSnapshots: Map<String, DeviceHomeSnapshot> = emptyMap(),
     onRefreshScan: () -> Unit,
-    @Suppress("UNUSED_PARAMETER") onToggleOrientation: () -> Unit,
     onPasteCode: (String) -> Unit,
     onClearPasteFeedback: () -> Unit,
     onOpenScanner: () -> Unit,
@@ -134,6 +142,8 @@ fun DevicesScreen(
     onForgetDevice: (DeviceItem) -> Unit,
     onRenameDevice: (DeviceItem, String) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
+    onSetDeviceUnlockPassword: (DeviceItem, String) -> Unit = { _, _ -> },
+    onClearDeviceUnlockPassword: (DeviceItem) -> Unit = {},
     onOpenSettings: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -148,6 +158,8 @@ fun DevicesScreen(
     var codeText by remember { mutableStateOf("") }
     var isRefreshing by remember { mutableStateOf(false) }
     var renamingDeviceId by remember { mutableStateOf<String?>(null) }
+    var unlockPasswordDevice by remember { mutableStateOf<DeviceItem?>(null) }
+    var unlockPasswordDraft by remember { mutableStateOf("") }
 
     LaunchedEffect(openAddSheetTrigger) {
         if (openAddSheetTrigger > 0) {
@@ -177,8 +189,11 @@ fun DevicesScreen(
         }
     }
 
-    BackHandler(enabled = addSheetOpen || renamingDeviceId != null) {
-        if (renamingDeviceId != null) {
+    BackHandler(enabled = addSheetOpen || renamingDeviceId != null || unlockPasswordDevice != null) {
+        if (unlockPasswordDevice != null) {
+            unlockPasswordDevice = null
+            unlockPasswordDraft = ""
+        } else if (renamingDeviceId != null) {
             renamingDeviceId = null
         } else {
             addSheetOpen = false
@@ -222,7 +237,7 @@ fun DevicesScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Remote Control",
+                            text = "Remote Control Plus",
                             color = c.label,
                             fontSize = 21.sp,
                             fontWeight = FontWeight.Bold,
@@ -389,6 +404,7 @@ fun DevicesScreen(
                                 DeviceGroupSection(
                                     title = s.availableComputers,
                                     devices = activeDevices,
+                                    deviceHomeSnapshots = deviceHomeSnapshots,
                                     isWide = isWide,
                                     isOfflineSection = false,
                                     animationsActive = animationsActive,
@@ -408,6 +424,8 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onUnlockPassword = { unlockPasswordDevice = it },
+                                    configuredUnlockIds = state.fingerprintConfiguredDeviceIds,
                                 )
                             }
                         } else if (state.devices.isEmpty()) {
@@ -443,6 +461,7 @@ fun DevicesScreen(
                                 DeviceGroupSection(
                                     title = s.offlineComputers,
                                     devices = offlineDevices,
+                                    deviceHomeSnapshots = deviceHomeSnapshots,
                                     isWide = isWide,
                                     isOfflineSection = true,
                                     animationsActive = animationsActive,
@@ -462,6 +481,8 @@ fun DevicesScreen(
                                     onCancelRemember = onCancelRemember,
                                     onForgetDevice = onForgetDevice,
                                     onRetryDevice = onRetryDevice,
+                                    onUnlockPassword = { unlockPasswordDevice = it },
+                                    configuredUnlockIds = state.fingerprintConfiguredDeviceIds,
                                 )
                             }
                         }
@@ -825,6 +846,68 @@ fun DevicesScreen(
             }
         }
     }
+
+    unlockPasswordDevice?.let { device ->
+        val configured = device.id in state.fingerprintConfiguredDeviceIds
+        AlertDialog(
+            onDismissRequest = {
+                unlockPasswordDevice = null
+                unlockPasswordDraft = ""
+            },
+            title = { Text(s.unlockPasswordTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(s.unlockPasswordMessage, fontSize = 13.5.sp)
+                    if (configured) {
+                        Text(s.unlockPasswordConfigured, color = c.label2, fontSize = 12.5.sp)
+                    }
+                    OutlinedTextField(
+                        value = unlockPasswordDraft,
+                        onValueChange = { unlockPasswordDraft = it },
+                        label = { Text(s.fingerprintPasswordHint) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = unlockPasswordDraft.isNotEmpty(),
+                    onClick = {
+                        val password = unlockPasswordDraft
+                        unlockPasswordDevice = null
+                        unlockPasswordDraft = ""
+                        onSetDeviceUnlockPassword(device, password)
+                    },
+                ) {
+                    Text(s.unlockPasswordSave)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (configured) {
+                        TextButton(
+                            onClick = {
+                                unlockPasswordDevice = null
+                                unlockPasswordDraft = ""
+                                onClearDeviceUnlockPassword(device)
+                            },
+                        ) {
+                            Text(s.unlockPasswordRemove)
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            unlockPasswordDevice = null
+                            unlockPasswordDraft = ""
+                        },
+                    ) {
+                        Text(s.cancel)
+                    }
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -924,6 +1007,7 @@ private fun DeviceSectionHeader(
 private fun DeviceGroupSection(
     title: String,
     devices: List<DeviceItem>,
+    deviceHomeSnapshots: Map<String, DeviceHomeSnapshot>,
     isWide: Boolean,
     isOfflineSection: Boolean,
     animationsActive: Boolean,
@@ -938,6 +1022,8 @@ private fun DeviceGroupSection(
     onCancelRemember: (DeviceItem) -> Unit,
     onForgetDevice: (DeviceItem) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
+    onUnlockPassword: (DeviceItem) -> Unit,
+    configuredUnlockIds: Set<String>,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -953,14 +1039,15 @@ private fun DeviceGroupSection(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(11.dp),
                     ) {
-                        pair.forEach { device ->
-                            LiquidGlassGroup(
-                                muted = isOfflineSection,
-                                cornerRadius = 20.dp,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                DeviceRow(
+                             pair.forEach { device ->
+                             LiquidGlassGroup(
+                                 muted = isOfflineSection,
+                                 cornerRadius = 20.dp,
+                                 modifier = Modifier.weight(1f),
+                             ) {
+                                 DeviceRow(
                                     device = device,
+                                     homeSnapshot = deviceHomeSnapshots[device.id],
                                     isRenaming = renamingDeviceId == device.id,
                                     animationsActive = animationsActive,
                                     onStartRename = { onStartRename(device) },
@@ -973,6 +1060,8 @@ private fun DeviceGroupSection(
                                     onCancelAsk = { onCancelRemember(device) },
                                     onForget = { onForgetDevice(device) },
                                     onRetry = { onRetryDevice(device) },
+                                    onUnlockPassword = { onUnlockPassword(device) },
+                                    unlockConfigured = device.id in configuredUnlockIds,
                                 )
                             }
                         }
@@ -988,6 +1077,7 @@ private fun DeviceGroupSection(
                 devices.forEachIndexed { idx, device ->
                     DeviceRow(
                         device = device,
+                        homeSnapshot = deviceHomeSnapshots[device.id],
                         isRenaming = renamingDeviceId == device.id,
                         animationsActive = animationsActive,
                         onStartRename = { onStartRename(device) },
@@ -1000,6 +1090,8 @@ private fun DeviceGroupSection(
                         onCancelAsk = { onCancelRemember(device) },
                         onForget = { onForgetDevice(device) },
                         onRetry = { onRetryDevice(device) },
+                        onUnlockPassword = { onUnlockPassword(device) },
+                        unlockConfigured = device.id in configuredUnlockIds,
                     )
                     if (idx < devices.lastIndex) {
                         HairlineDivider(modifier = Modifier.padding(start = 68.dp))
@@ -1013,6 +1105,7 @@ private fun DeviceGroupSection(
 @Composable
 private fun DeviceRow(
     device: DeviceItem,
+    homeSnapshot: DeviceHomeSnapshot?,
     isRenaming: Boolean,
     animationsActive: Boolean,
     onStartRename: () -> Unit,
@@ -1025,6 +1118,8 @@ private fun DeviceRow(
     onCancelAsk: () -> Unit,
     onForget: () -> Unit,
     onRetry: () -> Unit,
+    onUnlockPassword: () -> Unit,
+    unlockConfigured: Boolean,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -1033,6 +1128,7 @@ private fun DeviceRow(
     val isOffline = device.status == "offline" && !askIn
     val isUnreachOrRefused = !askIn && (device.status == "unreachable" || device.status == "refused")
     val canTapRow = !isRenaming && (device.isOnline || device.status == "checking" || isUnreachOrRefused || askIn)
+    val showHero = device.isOnline && !isOffline && !askIn && !askOut
     var menuExpanded by remember { mutableStateOf(false) }
 
     val askPulseState: State<Float>? = if (askIn && animationsActive) {
@@ -1100,6 +1196,22 @@ private fun DeviceRow(
             )
         }
 
+        if (showHero) {
+            DeviceHeroContent(
+                device = device,
+                snapshot = homeSnapshot,
+                onSelect = onSelect,
+                expanded = menuExpanded,
+                onExpandedChange = { menuExpanded = it },
+                onRename = onStartRename,
+                onRemember = onRemember,
+                onCancelAsk = onCancelAsk,
+                onRetry = onRetry,
+                onForget = onForget,
+                onUnlockPassword = onUnlockPassword,
+                unlockConfigured = unlockConfigured,
+            )
+        } else {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1238,6 +1350,8 @@ private fun DeviceRow(
                         onCancelAsk = onCancelAsk,
                         onRetry = onRetry,
                         onForget = onForget,
+                        onUnlockPassword = onUnlockPassword,
+                        unlockConfigured = unlockConfigured,
                     )
                 }
             }
@@ -1263,10 +1377,151 @@ private fun DeviceRow(
                         onCancelAsk = onCancelAsk,
                         onRetry = onRetry,
                         onForget = onForget,
+                        onUnlockPassword = onUnlockPassword,
+                        unlockConfigured = unlockConfigured,
                     )
                 }
             }
         }
+        }
+        }
+    }
+}
+
+@Composable
+private fun DeviceHeroContent(
+    device: DeviceItem,
+    snapshot: DeviceHomeSnapshot?,
+    onSelect: () -> Unit,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    onRename: () -> Unit,
+    onRemember: () -> Unit,
+    onCancelAsk: () -> Unit,
+    onRetry: () -> Unit,
+    onForget: () -> Unit,
+    onUnlockPassword: () -> Unit,
+    unlockConfigured: Boolean,
+) {
+    val c = RcThemeColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(224.dp),
+    ) {
+        snapshot?.preview?.let { preview ->
+            Image(
+                bitmap = preview,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(20.dp)),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.Black.copy(alpha = 0.52f),
+                            Color.Black.copy(alpha = 0.22f),
+                            Color.Black.copy(alpha = 0.72f),
+                        ),
+                    ),
+                ),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = device.name,
+                        color = Color.White,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = device.pathLabel.ifEmpty { "在线" },
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 12.sp,
+                    )
+                }
+                StatusDot(color = c.green, breathing = true, size = 8.dp)
+                DeviceMenuAnchor(
+                    device = device,
+                    expanded = expanded,
+                    onExpandedChange = onExpandedChange,
+                    onRename = onRename,
+                    onRemember = onRemember,
+                    onCancelAsk = onCancelAsk,
+                    onRetry = onRetry,
+                    onForget = onForget,
+                    onUnlockPassword = onUnlockPassword,
+                    unlockConfigured = unlockConfigured,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(c.primaryTop)
+                    .liquidPress(pressedScale = 0.96f, onClick = onSelect)
+                    .padding(horizontal = 28.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "连接",
+                    color = c.onPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val icons = snapshot?.runningApps
+                    ?.mapNotNull { snapshot.appIcons[it.appKey] }
+                    ?.distinct()
+                    ?.take(5)
+                    .orEmpty()
+                if (icons.isEmpty()) {
+                    Text(
+                        text = "连接后显示运行中的软件",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 11.5.sp,
+                    )
+                } else {
+                    icons.forEach { icon ->
+                        Image(
+                            bitmap = icon,
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .size(27.dp)
+                                .clip(RoundedCornerShape(7.dp)),
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "点击连接后解锁",
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 11.5.sp,
+                )
+            }
         }
     }
 }
@@ -1376,6 +1631,8 @@ private fun DeviceMenuAnchor(
     onCancelAsk: () -> Unit,
     onRetry: () -> Unit,
     onForget: () -> Unit,
+    onUnlockPassword: () -> Unit,
+    unlockConfigured: Boolean,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -1439,6 +1696,18 @@ private fun DeviceMenuAnchor(
                         onClick = {
                             onExpandedChange(false)
                             onRename()
+                        },
+                    )
+                    PopoverMenuItem(
+                        label = if (unlockConfigured) {
+                            "${s.menuUnlockPassword} · ${if (s.isEn) "saved" else "已设置"}"
+                        } else {
+                            s.menuUnlockPassword
+                        },
+                        icon = Icons.Rounded.Lock,
+                        onClick = {
+                            onExpandedChange(false)
+                            onUnlockPassword()
                         },
                     )
                     if (canRemember) {

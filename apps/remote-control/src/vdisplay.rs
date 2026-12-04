@@ -13,6 +13,7 @@
 //!   default "extend all", which would also switch them on.
 
 use std::{
+    collections::HashMap,
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
@@ -120,6 +121,7 @@ pub enum DisplayKind {
     Persistent,
     Temporary,
     Auto,
+    Session,
 }
 
 impl DisplayKind {
@@ -128,6 +130,7 @@ impl DisplayKind {
             DisplayKind::Persistent => "persistent",
             DisplayKind::Temporary => "temporary",
             DisplayKind::Auto => "auto",
+            DisplayKind::Session => "session",
         }
     }
 
@@ -136,6 +139,7 @@ impl DisplayKind {
             DisplayKind::Persistent => crate::proto::VDISP_KIND_PERSISTENT,
             DisplayKind::Temporary => crate::proto::VDISP_KIND_TEMP,
             DisplayKind::Auto => crate::proto::VDISP_KIND_AUTO,
+            DisplayKind::Session => crate::proto::VDISP_KIND_SESSION,
         }
     }
 
@@ -144,6 +148,7 @@ impl DisplayKind {
             "persistent" => Some(DisplayKind::Persistent),
             "temporary" => Some(DisplayKind::Temporary),
             "auto" => Some(DisplayKind::Auto),
+            "session" => Some(DisplayKind::Session),
             _ => None,
         }
     }
@@ -153,6 +158,7 @@ impl DisplayKind {
             DisplayKind::Persistent => "常驻",
             DisplayKind::Temporary => "临时",
             DisplayKind::Auto => "自动",
+            DisplayKind::Session => "会话",
         }
     }
 }
@@ -407,6 +413,7 @@ struct ManagerInner {
     /// Serializes mutating driver / display operations without blocking state reads.
     op_lock: Mutex<()>,
     state: Mutex<State>,
+    session_layouts: Mutex<HashMap<String, Vec<BeforeDisplay>>>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     stop: AtomicBool,
     /// Wakes the watchdog when a display is added or on shutdown.
@@ -436,6 +443,7 @@ impl VirtualDisplayManager {
                 driver_override: None,
                 driver_probe_cache: None,
             }),
+            session_layouts: Mutex::new(HashMap::new()),
             on_change: Mutex::new(on_change),
             stop: AtomicBool::new(false),
             wake: std::sync::Condvar::new(),
@@ -597,7 +605,7 @@ impl VirtualDisplayManager {
         }
 
         let guid = derive_persistent_guid(&self.inner.host_id, slot);
-        let hw = attach_sudo_display(w, h, hz, dpi_percent, guid)?;
+        let hw = attach_sudo_display(w, h, hz, dpi_percent, guid, false)?;
         let info = VirtualDisplayInfo {
             slot,
             id: guid_to_string(&guid),
@@ -668,7 +676,14 @@ impl VirtualDisplayManager {
         };
 
         let guid = derive_remote_guid(peer_id, peer_slot);
-        let hw = attach_sudo_display(w, h, hz, dpi_percent, guid)?;
+        let hw = attach_sudo_display(
+            w,
+            h,
+            hz,
+            dpi_percent,
+            guid,
+            session_uses_atomic_topology(kind),
+        )?;
         let info = VirtualDisplayInfo {
             slot,
             id: guid_to_string(&guid),
@@ -693,6 +708,13 @@ impl VirtualDisplayManager {
             let mut st = self.inner.state.lock().unwrap();
             st.displays.push(info.clone());
             st.displays.sort_by_key(|d| d.slot);
+        }
+        if let Some(layout) = hw.session_layout {
+            self.inner
+                .session_layouts
+                .lock()
+                .unwrap()
+                .insert(info.id.clone(), layout);
         }
         log!(
             "vdisplay: created {:?} slot {} ({}) for {} on {} {}x{}@{}Hz (dpi={})",
@@ -724,6 +746,18 @@ impl VirtualDisplayManager {
     }
 
     pub fn close_by_id(&self, id: &str) -> Result<VirtualDisplayInfo> {
+        self.close_by_id_inner(id, true)
+    }
+
+    /// Closes a session display whose display topology has already been restored
+    /// by the privacy controller. Skipping the pre-session layout pass here keeps
+    /// the CCD restore that just ran from being fought by a second
+    /// `ChangeDisplaySettingsExW` commit.
+    pub fn close_by_id_after_topology_restore(&self, id: &str) -> Result<VirtualDisplayInfo> {
+        self.close_by_id_inner(id, false)
+    }
+
+    fn close_by_id_inner(&self, id: &str, restore_layout: bool) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         let removed = {
             let mut st = self.inner.state.lock().unwrap();
@@ -741,6 +775,19 @@ impl VirtualDisplayManager {
             item
         };
 
+        if restore_layout && removed.kind == DisplayKind::Session {
+            let layout = self
+                .inner
+                .session_layouts
+                .lock()
+                .unwrap()
+                .remove(&removed.id);
+            if let Some(layout) = layout
+                && let Err(error) = restore_session_layout(&removed.device_name, &layout)
+            {
+                log!("vdisplay: failed to restore pre-session layout: {error:#}");
+            }
+        }
         let icon_snap = crate::desktop_icons::capture();
         if let Err(e) = sudo_remove_display(removed.guid) {
             log!("vdisplay: SudoVDA remove {} failed: {e:#}", removed.id);
@@ -779,7 +826,7 @@ impl VirtualDisplayManager {
     }
 
     /// Starts the 2-minute deletion grace timer for temporary/auto displays owned by `peer_id`.
-    pub fn on_peer_disconnected(&self, peer_id: &str) {
+    pub fn on_peer_disconnected(&self, peer_id: &str, protected_display: Option<&str>) {
         let mut changed = false;
         let deadline = Instant::now() + TEMP_GRACE_DURATION;
         {
@@ -787,7 +834,7 @@ impl VirtualDisplayManager {
             for d in &mut st.displays {
                 if d.kind != DisplayKind::Persistent
                     && let DisplaySource::Remote { peer_id: owner, .. } = &d.source
-                    && owner == peer_id
+                    && owner == peer_id && Some(d.id.as_str()) != protected_display
                 {
                     d.expires_at = Some(deadline);
                     changed = true;
@@ -800,6 +847,26 @@ impl VirtualDisplayManager {
                 TEMP_GRACE_DURATION.as_secs()
             );
             self.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn close_session_displays(&self, peer_id: &str) {
+        let ids: Vec<String> = {
+            let st = self.inner.state.lock().unwrap();
+            st.displays
+                .iter()
+                .filter(|display| {
+                    display.kind == DisplayKind::Session
+                        && matches!(&display.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id)
+                })
+                .map(|display| display.id.clone())
+                .collect()
+        };
+        for id in ids {
+            if let Err(error) = self.close_by_id(&id) {
+                log!("vdisplay: failed to close session display {id}: {error:#}");
+            }
         }
     }
 
@@ -836,6 +903,19 @@ impl VirtualDisplayManager {
             items
         };
         for item in &items {
+            if item.kind == DisplayKind::Session {
+                let layout = self
+                    .inner
+                    .session_layouts
+                    .lock()
+                    .unwrap()
+                    .remove(&item.id);
+                if let Some(layout) = layout
+                    && let Err(error) = restore_session_layout(&item.device_name, &layout)
+                {
+                    log!("vdisplay: failed to restore pre-session layout: {error:#}");
+                }
+            }
             if let Err(e) = sudo_remove_display(item.guid) {
                 log!("vdisplay: close_all remove {} failed: {e:#}", item.id);
             }
@@ -964,6 +1044,7 @@ struct AttachedDisplay {
     height: u16,
     hz: u16,
     dpi_percent: u16,
+    session_layout: Option<Vec<BeforeDisplay>>,
 }
 
 fn attach_sudo_display(
@@ -972,15 +1053,38 @@ fn attach_sudo_display(
     hz: u16,
     dpi_percent: u16,
     guid: GUID,
+    session_mode: bool,
 ) -> Result<AttachedDisplay> {
     let before = snapshot_active_displays();
     let icon_snap = (!before.is_empty()).then(crate::desktop_icons::capture).flatten();
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
 
-    let Some(mut path) = wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) else {
-        // Remove it, or the driver keeps an orphan display nobody tracks.
-        let _ = sudo_remove_display(guid);
-        bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+    let mut path = match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_millis(1200)) {
+        Some(p) => p,
+        None => {
+            // Windows CCD may remember this SudoVDA target as inactive (e.g. after
+            // privacy screen restored physical-only topology or user chose "PC screen only").
+            let _ = sudo_ping();
+            log!(
+                "vdisplay: target {} did not appear active within 1.2 s; switching to Extend topology",
+                out.target_id
+            );
+            unsafe {
+                let rc = SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                if rc != ERROR_SUCCESS.0 as i32 {
+                    log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
+                }
+            }
+            let _ = sudo_ping();
+            match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) {
+                Some(p) => p,
+                None => {
+                    // Remove it, or the driver keeps an orphan display nobody tracks.
+                    let _ = sudo_remove_display(guid);
+                    bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+                }
+            }
+        }
     };
     // SudoVDA drops every display when no IOCTL comes for ~3 s, and the
     // watchdog only pings once this display is listed: ping along the way.
@@ -1018,50 +1122,73 @@ fn attach_sudo_display(
         path = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);
     }
 
-    // Reconcile display layout and requested virtual display mode in one atomic
-    // commit: preserve the pre-attach primary monitor and physical coordinates,
-    // prevent the virtual display from stealing (0, 0) or shifting the virtual
-    // desktop origin into negative space, and apply requested resolution/Hz.
-    let before_rects: Vec<(TargetKey, RECT)> = before
-        .iter()
-        .filter_map(|b| b.mode.map(|m| (TargetKey::from_path(&b.path), m.rect)))
-        .collect();
-    let vdisp_key = TargetKey::from_parts(out.adapter_luid, out.target_id);
-    let current_others = collect_other_displays(&before_rects, vdisp_key, &path.device_name);
-    let mode = query_display_mode(&path.device_name);
-    let plan = plan_display_layout(
-        &before_rects,
-        &current_others,
-        mode,
-        w as u32,
-        h as u32,
-        hz as u32,
-    );
-    if !plan.is_empty() {
-        if !plan.other_moves.is_empty() {
-            let moved: Vec<String> = plan
-                .other_moves
-                .iter()
-                .map(|m| {
-                    format!(
-                        "{}->({},{}){}",
-                        m.device_name,
-                        m.x,
-                        m.y,
-                        if m.set_primary { " [primary]" } else { "" }
-                    )
-                })
-                .collect();
-            log!("vdisplay: restoring pre-attach display layout: {}", moved.join(", "));
-        }
-        if let Err(e) = apply_layout_plan(&path.device_name, w as u32, h as u32, hz as u32, &plan) {
-            log!("vdisplay: apply_layout_plan on {} failed: {e:#}", path.device_name);
+    // Privacy sessions switch to a CCD topology that contains only virtual
+    // outputs, so they must not first push physical displays around with
+    // ChangeDisplaySettingsExW: drivers reject the overlapping intermediate
+    // layout (DISP_CHANGE -1), which previously aborted the whole session.
+    // Only apply the requested mode to the new virtual output here and let
+    // PrivacyController::enable() do the atomic topology switch.
+    if session_mode {
+        if let Err(e) = apply_session_virtual_mode(&path.device_name, w as u32, h as u32, hz as u32) {
+            log!("vdisplay: session mode change on {} failed: {e:#}", path.device_name);
         }
         thread::sleep(Duration::from_millis(120));
         let _ = sudo_ping();
+    } else {
+        // Reconcile display layout and requested virtual display mode in one atomic
+        // commit: preserve the pre-attach primary monitor and physical coordinates,
+        // prevent the virtual display from stealing (0, 0) or shifting the virtual
+        // desktop origin into negative space, and apply requested resolution/Hz.
+        let before_rects: Vec<(TargetKey, RECT)> = before
+            .iter()
+            .filter_map(|b| b.mode.map(|m| (TargetKey::from_path(&b.path), m.rect)))
+            .collect();
+        let vdisp_key = TargetKey::from_parts(out.adapter_luid, out.target_id);
+        let current_others = collect_other_displays(&before_rects, vdisp_key, &path.device_name);
+        let mode = query_display_mode(&path.device_name);
+        let plan = plan_display_layout(
+            &before_rects,
+            &current_others,
+            mode,
+            w as u32,
+            h as u32,
+            hz as u32,
+        );
+        if !plan.is_empty() {
+            if !plan.other_moves.is_empty() {
+                let moved: Vec<String> = plan
+                    .other_moves
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{}->({},{}){}",
+                            m.device_name,
+                            m.x,
+                            m.y,
+                            if m.set_primary { " [primary]" } else { "" }
+                        )
+                    })
+                    .collect();
+                log!("vdisplay: restoring pre-attach display layout: {}", moved.join(", "));
+            }
+            if let Err(e) = apply_layout_plan(&path.device_name, w as u32, h as u32, hz as u32, &plan) {
+                log!("vdisplay: apply_layout_plan on {} failed: {e:#}", path.device_name);
+            }
+            thread::sleep(Duration::from_millis(120));
+            let _ = sudo_ping();
+        }
     }
 
     let settled = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);
+    // Privacy sessions immediately replace the active topology with a CCD
+    // config containing only virtual outputs. Do not first move physical
+    // monitors with ChangeDisplaySettingsExW: some Windows drivers reject the
+    // overlapping intermediate layout, even though the final CCD topology is
+    // valid. The regular attach plan above already configures and places the
+    // new output; PrivacyController then atomically makes it primary and turns
+    // physical outputs off.
+    let session_layout = session_mode.then(|| before.clone());
+    let settled = find_target_path(out.adapter_luid, out.target_id).unwrap_or(settled);
     let applied_dpi = if dpi_percent > 0 {
         let snapped = snap_dpi(dpi_percent);
         match apply_monitor_dpi(settled.source_adapter_luid, settled.source_id, snapped) {
@@ -1106,6 +1233,7 @@ fn attach_sudo_display(
         height: actual_h,
         hz: actual_hz,
         dpi_percent: applied_dpi,
+        session_layout,
     })
 }
 
@@ -1729,6 +1857,47 @@ fn plan_display_layout(
     }
 }
 
+fn restore_session_layout(vdisp_name: &str, before: &[BeforeDisplay]) -> Result<()> {
+    let before_rects: Vec<(TargetKey, RECT)> = before
+        .iter()
+        .filter_map(|display| {
+            display
+                .mode
+                .map(|mode| (TargetKey::from_path(&display.path), mode.rect))
+        })
+        .collect();
+    let Some(session_path) = list_active_paths()
+        .into_iter()
+        .find(|path| path.device_name.eq_ignore_ascii_case(vdisp_name))
+    else {
+        return Ok(());
+    };
+    let session_key = TargetKey::from_path(&session_path);
+    let others = collect_other_displays(&before_rects, session_key, vdisp_name);
+    let Some(session_mode) = query_display_mode(vdisp_name) else {
+        return Ok(());
+    };
+    let plan = plan_display_layout(
+        &before_rects,
+        &others,
+        Some(session_mode),
+        session_mode.width,
+        session_mode.height,
+        session_mode.hz.max(1),
+    );
+    if plan.is_empty() {
+        return Ok(());
+    }
+    apply_layout_plan(
+        vdisp_name,
+        session_mode.width,
+        session_mode.height,
+        session_mode.hz.max(1),
+        &plan,
+    )
+    .context("restore pre-session display layout")
+}
+
 fn stage_and_commit_layout(
     vdisp_name: &str,
     w: u32,
@@ -1811,11 +1980,209 @@ fn apply_layout_plan(vdisp_name: &str, w: u32, h: u32, hz: u32, plan: &LayoutPla
     }
 }
 
+/// Applies the requested resolution/refresh rate to a freshly attached virtual
+/// display without touching the positions of any physical display. Used by
+/// privacy sessions, where the physical outputs are about to be switched off
+/// atomically via `SetDisplayConfig`; moving them first can be rejected by
+/// drivers (DISP_CHANGE -1) and would abort the session.
+fn apply_session_virtual_mode(vdisp_name: &str, w: u32, h: u32, hz: u32) -> Result<()> {
+    let wide = HSTRING::from(vdisp_name);
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    if !unsafe { EnumDisplaySettingsW(&wide, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        bail!("EnumDisplaySettingsW({vdisp_name}) failed");
+    }
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    dm.dmPelsWidth = w;
+    dm.dmPelsHeight = h;
+    dm.dmDisplayFrequency = hz;
+    let first = unsafe { ChangeDisplaySettingsExW(&wide, Some(&dm), None, CDS_UPDATEREGISTRY, None) };
+    if first == DISP_CHANGE_SUCCESSFUL {
+        return Ok(());
+    }
+    // Some drivers expose a fixed refresh rate for the virtual output; retry
+    // with the resolution only so the session still matches the controller's
+    // aspect ratio instead of falling back to the EDID default mode.
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    let retry = unsafe { ChangeDisplaySettingsExW(&wide, Some(&dm), None, CDS_UPDATEREGISTRY, None) };
+    if retry == DISP_CHANGE_SUCCESSFUL {
+        log!(
+            "vdisplay: session refresh {}Hz unsupported on {}; applied {}x{} at the driver default rate",
+            hz,
+            vdisp_name,
+            w,
+            h
+        );
+        return Ok(());
+    }
+    bail!(
+        "ChangeDisplaySettingsExW({vdisp_name} {w}x{h}@{hz}) failed: {first:?}; resolution-only retry: {retry:?}"
+    )
+}
+
+/// Session displays are handed over to the privacy controller, which installs
+/// the final topology in one `SetDisplayConfig` call. Other display kinds still
+/// use the layout planner to keep the physical desktop origin stable.
+fn session_uses_atomic_topology(kind: DisplayKind) -> bool {
+    kind == DisplayKind::Session
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DpiApply {
+pub(crate) enum DpiApply {
     Unchanged,
     Applied,
     Failed,
+}
+
+fn dpi_percent_from_rel(min_scale_rel: i32, cur_scale_rel: i32) -> Option<u16> {
+    let recommended_idx = min_scale_rel.unsigned_abs() as i32;
+    let cur_idx = recommended_idx.checked_add(cur_scale_rel)?;
+    usize::try_from(cur_idx).ok().and_then(|i| DPI_SCALE_STEPS.get(i).copied())
+}
+
+/// Queries the current per-monitor DPI scaling percentage (e.g. `100`, `125`, `150`, `175`)
+/// for a display source via `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`.
+pub(crate) fn query_monitor_dpi(adapter_luid: LUID, source_id: u32) -> Option<u16> {
+    let mut get_pkt = DisplayConfigDpiGet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
+            size: size_of::<DisplayConfigDpiGet>() as u32,
+            adapterId: adapter_luid,
+            id: source_id,
+        },
+        min_scale_rel: 0,
+        cur_scale_rel: 0,
+        max_scale_rel: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut get_pkt.header) } != ERROR_SUCCESS.0 as i32 {
+        return None;
+    }
+    dpi_percent_from_rel(get_pkt.min_scale_rel, get_pkt.cur_scale_rel)
+}
+
+/// Applies per-monitor DPI scaling (`target_percent`, snapped to the nearest valid
+/// Windows DPI step) to a display source. Returns `true` if already at that scale or applied.
+pub(crate) fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16) -> bool {
+    if target_percent == 0 {
+        return true;
+    }
+    apply_monitor_dpi(adapter_luid, source_id, snap_dpi(target_percent)) != DpiApply::Failed
+}
+
+/// Applies Windows display scaling (DPI) to the active display whose GDI name
+/// is `device_name` (for example `\\.\DISPLAY1`). This is the same per-monitor
+/// setting exposed by Settings > Display > Scale; it changes how large Windows
+/// draws UI, not the video stream's pixel dimensions.
+pub(crate) fn set_display_dpi(device_name: &str, target_percent: u16) -> DpiApply {
+    if target_percent == 0 {
+        return DpiApply::Unchanged;
+    }
+    unsafe {
+        let flags = QDC_ONLY_ACTIVE_PATHS;
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
+            return DpiApply::Failed;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            flags,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return DpiApply::Failed;
+        }
+        paths.truncate(path_count as usize);
+        for path in paths {
+            if source_device_name(&path).is_some_and(|name| name.eq_ignore_ascii_case(device_name)) {
+                return apply_monitor_dpi(
+                    path.sourceInfo.adapterId,
+                    path.sourceInfo.id,
+                    snap_dpi(target_percent),
+                );
+            }
+        }
+    }
+    DpiApply::Failed
+}
+
+/// Applies Windows display scaling to a specific display target. In a clone
+/// topology the physical and virtual outputs can share a GDI device name, so a
+/// name-only lookup would scale the wrong source. Target LUID + id identifies
+/// the exact active path the viewer is streaming.
+pub(crate) fn set_display_dpi_for_target(
+    adapter_luid: LUID,
+    target_id: u32,
+    target_percent: u16,
+) -> DpiApply {
+    if target_percent == 0 {
+        return DpiApply::Unchanged;
+    }
+    unsafe {
+        let flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
+            return DpiApply::Failed;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            flags,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return DpiApply::Failed;
+        }
+        paths.truncate(path_count as usize);
+        let Some(path) = paths.iter().find(|path| {
+            path.targetInfo.adapterId.LowPart == adapter_luid.LowPart
+                && path.targetInfo.adapterId.HighPart == adapter_luid.HighPart
+                && path.targetInfo.id == target_id
+        }) else {
+            return DpiApply::Failed;
+        };
+        apply_monitor_dpi(
+            path.sourceInfo.adapterId,
+            path.sourceInfo.id,
+            snap_dpi(target_percent),
+        )
+    }
+}
+
+fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    unsafe {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if DisplayConfigGetDeviceInfo(&mut source.header) != ERROR_SUCCESS.0 as i32 {
+            return None;
+        }
+        let len = source
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(source.viewGdiDeviceName.len());
+        Some(String::from_utf16_lossy(&source.viewGdiDeviceName[..len]))
+    }
 }
 
 fn compute_dpi_scale_rel(
@@ -1996,6 +2363,21 @@ mod tests {
     }
 
     #[test]
+    fn dpi_percent_from_rel_decodes_steps() {
+        // Recommended 100% (min=0), current 100% (cur=0) -> 100.
+        assert_eq!(dpi_percent_from_rel(0, 0), Some(100));
+        // Recommended 175% (min=-3), current 175% (cur=0) -> 175.
+        assert_eq!(dpi_percent_from_rel(-3, 0), Some(175));
+        // Recommended 175% (min=-3), current 150% (cur=-1) -> 150.
+        assert_eq!(dpi_percent_from_rel(-3, -1), Some(150));
+        // Recommended 175% (min=-3), current 200% (cur=1) -> 200.
+        assert_eq!(dpi_percent_from_rel(-3, 1), Some(200));
+        // Out of bounds returns None.
+        assert_eq!(dpi_percent_from_rel(0, -1), None);
+        assert_eq!(dpi_percent_from_rel(0, 99), None);
+    }
+
+    #[test]
     fn layout_plan_keeps_valid_remembered_placement() {
         let p1 = rect(0, 0, 2560, 1440);
         let p2 = rect(2560, -666, 1440, 2560);
@@ -2125,5 +2507,16 @@ mod tests {
                 apply_mode: true,
             })
         );
+    }
+
+    #[test]
+    fn only_session_displays_use_atomic_topology_switch() {
+        // Regression guard for the privacy-screen failure where a session
+        // display first pushed physical monitors with ChangeDisplaySettingsExW
+        // and the driver rejected the intermediate overlapping layout.
+        assert!(session_uses_atomic_topology(DisplayKind::Session));
+        assert!(!session_uses_atomic_topology(DisplayKind::Auto));
+        assert!(!session_uses_atomic_topology(DisplayKind::Temporary));
+        assert!(!session_uses_atomic_topology(DisplayKind::Persistent));
     }
 }

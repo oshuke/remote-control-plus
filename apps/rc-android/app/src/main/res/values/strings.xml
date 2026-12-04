@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Remote Control</string>
+    <string name="app_name">Remote Control Plus</string>
+    <string name="remote_key_filter_description">用于在全屏远控时将 Win 键发送到被控 Windows</string>
 </resources>

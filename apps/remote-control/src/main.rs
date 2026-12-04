@@ -31,6 +31,7 @@ mod host;
 mod i18n;
 mod ident;
 mod inject;
+mod identity;
 mod input_guard;
 mod install;
 mod keys;
@@ -42,9 +43,11 @@ mod monitors;
 mod net;
 mod node;
 mod nv12;
+mod paths;
 mod pipe;
 mod pipeline;
 mod power;
+mod privacy;
 mod present;
 mod proto;
 mod qsv;
@@ -85,7 +88,7 @@ macro_rules! log {
 }
 
 #[derive(Parser)]
-#[command(version = update::APP_VERSION, about = "remote control: remote desktop for Windows")]
+#[command(version = update::APP_VERSION, name = "remote-control-plus", about = identity::PRODUCT_NAME)]
 struct Cli {
     /// Without a command: the lobby.
     #[command(subcommand)]
@@ -295,7 +298,8 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(level).init();
     stats::now_us();
     setup_process();
-    if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() != Some("apply-update") {
+    let first_arg = std::env::args_os().nth(1).and_then(|s| s.into_string().ok());
+    if first_arg.as_deref() != Some("apply-update") && first_arg.as_deref() != Some("--uninstall") {
         update::cleanup_stale_files();
     }
     let parsed = Cli::parse();

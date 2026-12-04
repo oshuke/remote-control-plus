@@ -51,15 +51,15 @@ use crate::{
 const POLICY_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const POLICY_VALUE: &str = "SoftwareSASGeneration";
 /// Where install keeps the policy value it replaced, for uninstall.
-const BACKUP_KEY: &str = r"SOFTWARE\remote-control";
-const FIREWALL_RULE: &str = "remote-control-service";
+const BACKUP_KEY: &str = r"SOFTWARE\RemoteControlPlus";
+const FIREWALL_RULE: &str = "remote-control-plus-service";
 /// Interactive users may start and stop the service (the lobby starts it,
 /// its tray menu stops it), only SYSTEM and administrators change or remove it.
 const SERVICE_SDDL: &str =
     "D:(A;;CCDCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 /// The lobby, hidden in the tray, at logon while the service is installed.
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "remote-control";
+const RUN_VALUE: &str = "remote-control-plus";
 
 fn require_admin() -> Result<()> {
     if unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
@@ -473,7 +473,7 @@ fn helper_exes() -> Vec<PathBuf> {
     if let Ok(me) = live_exe() {
         v.push(me);
     }
-    v.push(old_install_dir().join("remote-control.exe"));
+    v.push(old_install_dir().join(crate::identity::EXECUTABLE_NAME));
     v
 }
 
@@ -499,7 +499,7 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
 
     let info = ServiceInfo {
         name: SERVICE_NAME.into(),
-        display_name: "remote-control host".into(),
+        display_name: "Remote Control Plus host".into(),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,

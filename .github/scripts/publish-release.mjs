@@ -6,7 +6,7 @@ const args = new Set(process.argv.slice(2));
 const tag = process.env.TAG || '';
 const exePath = process.env.EXE_PATH || '';
 const apkPath = (process.env.APK_PATH || '').trim();
-const manifestOut = process.env.OUT_MANIFEST || 'latest.json';
+const manifestOut = process.env.OUT_MANIFEST || 'latest-plus.json';
 const githubRepo = process.env.GITHUB_REPO || '';
 const cnbRepo = (process.env.CNB_REPO || '').trim();
 const signingKeyHex = (process.env.UPDATE_SIGNING_KEY || '').trim();
@@ -44,11 +44,17 @@ function buildManifest() {
 
   const urls = [];
   if (cnbRepo) {
-    urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control.exe`);
+    urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control-plus.exe`);
   }
-  urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control.exe`);
+  urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control-plus.exe`);
 
-  const manifest = { version, sha256, notes, urls, sig };
+  const manifest = {
+    version,
+    sha256,
+    notes,
+    urls,
+    sig,
+  };
 
   // Phone section. Android checks the APK's own signing certificate, so it needs no manifest
   // signature; the PC signature above covers only version + exe sha256, so this section can sit
@@ -159,10 +165,10 @@ async function syncCnb() {
   const rel = await ensureRelease(tag, tag, branch, true);
   await uploadAsset(rel.id, exePath, path.basename(exePath));
   if (apkPath) await uploadAsset(rel.id, apkPath, path.basename(apkPath));
-  await uploadAsset(rel.id, manifestOut, 'latest.json');
+  await uploadAsset(rel.id, manifestOut, 'latest-plus.json');
 
   const latestRel = await ensureRelease('latest', 'latest', branch, false);
-  await uploadAsset(latestRel.id, manifestOut, 'latest.json');
+  await uploadAsset(latestRel.id, manifestOut, 'latest-plus.json');
 }
 
 if (args.has('--manifest')) buildManifest();

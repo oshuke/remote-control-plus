@@ -722,6 +722,87 @@ pub fn capture_window_thumb_png(hwnd_raw: u64) -> Option<Vec<u8>> {
     }
 }
 
+/// Captures the currently visible desktop rectangle, including Winlogon when the
+/// caller has followed the active input desktop, as a compact RGB PNG.
+pub fn capture_display_thumb_png(x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+    let _ = crate::desktop::follow();
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(width.min(i32::MAX as u32) as i32),
+        bottom: y.saturating_add(height.min(i32::MAX as u32) as i32),
+    };
+    let sw = rect.right - rect.left;
+    let sh = rect.bottom - rect.top;
+    if sw < 64 || sh < 48 || sw > 16_000 || sh > 16_000 {
+        return None;
+    }
+    let scale = (THUMB_MAX_W as f64 / sw as f64)
+        .min(THUMB_MAX_H as f64 / sh as f64)
+        .min(1.0);
+    let tw = ((sw as f64 * scale).round() as i32).max(2) & !1;
+    let th = ((sh as f64 * scale).round() as i32).max(2) & !1;
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let dst_dc = CreateCompatibleDC(Some(screen_dc));
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tw,
+                biHeight: -th,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dst_bmp = CreateDIBSection(Some(dst_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let result = if let Ok(dst_bmp) = dst_bmp
+            && !dst_dc.is_invalid()
+            && !bits.is_null()
+        {
+            let old_dst = SelectObject(dst_dc, HGDIOBJ(dst_bmp.0));
+            let _ = SetStretchBltMode(dst_dc, HALFTONE);
+            let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
+            let ok = StretchBlt(
+                dst_dc,
+                0,
+                0,
+                tw,
+                th,
+                Some(screen_dc),
+                rect.left,
+                rect.top,
+                sw,
+                sh,
+                SRCCOPY,
+            )
+            .as_bool();
+            let png = if ok {
+                let raw = std::slice::from_raw_parts(bits as *const u8, (tw * th * 4) as usize);
+                encode_bgra_as_rgb_png(raw, tw as u32, th as u32)
+            } else {
+                None
+            };
+            SelectObject(dst_dc, old_dst);
+            let _ = DeleteObject(HGDIOBJ(dst_bmp.0));
+            png
+        } else {
+            None
+        };
+        if !dst_dc.is_invalid() {
+            let _ = DeleteDC(dst_dc);
+        }
+        let _ = ReleaseDC(None, screen_dc);
+        result
+    }
+}
+
 unsafe fn query_window_hicon(hwnd: HWND) -> HICON {
     unsafe {
         for kind in [ICON_BIG as usize, ICON_SMALL2 as usize] {

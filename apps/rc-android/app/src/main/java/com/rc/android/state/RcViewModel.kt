@@ -26,7 +26,9 @@ import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
+import com.rc.android.model.DeviceHomeSnapshot
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HINT_LOCKED
 import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MonitorInfo
@@ -45,9 +47,10 @@ import com.rc.android.model.StreamMeta
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.TouchMode
 import com.rc.android.ui.DockIconNormalizer
+import com.rc.android.ui.resolveRcStrings
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.VdisplayPref
-import com.rc.android.model.normalizePhoneDisplaySpec
+import com.rc.android.model.normalizeLandscapeDisplaySpec
 import com.rc.android.nativebridge.NativeCallback
 import com.rc.android.nativebridge.RcNative
 import com.rc.android.update.AppUpdater
@@ -116,6 +119,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var appContext: Context? = null
     private var appUpdater: AppUpdater? = null
 
+    /** True while a non-virtual keyboard/mouse/touchpad is attached. */
+    private var externalInputAvailable = false
+    private var cursorModeSent: Boolean? = null
+    /** Peripheral mode was chosen automatically, so unplugging can restore Trackpad. */
+    private var peripheralAutoEngaged = false
+    private var temporaryLeaveDeadlineMs = 0L
+    private val temporaryLeaveGuard = Object()
+    private var fingerprintUnlockStore: FingerprintUnlockStore? = null
+    private val autoUnlockInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var pendingUnlockDeviceId: String = ""
+    private var pendingUnlockPassword: String = ""
+
     /** Lives with the ViewModel so a download keeps going across activity recreation. */
     fun updater(context: Context): AppUpdater =
         appUpdater ?: AppUpdater(context).also { appUpdater = it }
@@ -155,6 +170,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val savedQuality = loadQualityPrefs(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+        fingerprintUnlockStore = FingerprintUnlockStore(appCtx)
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
@@ -165,6 +181,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 modelName = modelName,
                 themeMode = themeMode,
                 appLanguage = appLanguage,
+                privacyScreenEnabled = sp.getBoolean("privacy_screen", false),
+                lockOnDisconnectEnabled = sp.getBoolean("lock_on_disconnect", true),
+                fingerprintUnlockEnabled = false,
+                fingerprintPasswordReady = false,
+                fingerprintUnlockPrompt = false,
+                fingerprintConfiguredDeviceIds = fingerprintUnlockStore?.configuredDeviceIds().orEmpty(),
             )
         }
         val deviceName = customName.ifEmpty { modelName }
@@ -498,7 +520,77 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun setTouchMode(mode: TouchMode) {
+        peripheralAutoEngaged = false
         _ui.update { it.copy(touchMode = mode) }
+        syncCursorMode(mode)
+    }
+
+    /**
+     * Peripheral mode is the only mode where the host must keep reporting its
+     * real Windows pointer: there the remote cursor shape/position is the
+     * pointer the user sees, exactly like sitting at the PC.
+     */
+    private fun syncCursorMode(mode: TouchMode) {
+        // An attached physical mouse/touchpad always drives the real Windows
+        // pointer, even if auto-detection could not switch the touch mode.
+        val host = mode == TouchMode.Peripheral || externalInputAvailable
+        if (cursorModeSent == host) return
+        cursorModeSent = host
+        sessionCtrlExecutor.execute { RcNative.nativeSetCursorMode(host) }
+    }
+
+    /**
+     * Called when Android reports an external keyboard/mouse/touchpad being
+     * attached or removed. Peripheral mode is exclusive with Direct/Trackpad,
+     * and only auto-engaged mode reverts when the last device disappears.
+     */
+    fun onExternalInputAvailabilityChanged(available: Boolean, mouseAvailable: Boolean = available) {
+        val inputChanged = externalInputAvailable != available
+        externalInputAvailable = available
+        _ui.update { it.copy(externalMouseAvailable = mouseAvailable) }
+        if (!inputChanged) return
+        if (available) {
+            if (_ui.value.touchMode != TouchMode.Peripheral) {
+                peripheralAutoEngaged = true
+                _ui.update { it.copy(touchMode = TouchMode.Peripheral) }
+            }
+            syncCursorMode(_ui.value.touchMode)
+        } else if (_ui.value.touchMode == TouchMode.Peripheral) {
+            peripheralAutoEngaged = false
+            _ui.update { it.copy(touchMode = TouchMode.Direct) }
+            syncCursorMode(TouchMode.Direct)
+        } else {
+            syncCursorMode(_ui.value.touchMode)
+        }
+    }
+
+    /** Re-apply auto Peripheral mode when a session enters fullscreen. */
+    private fun applyPeripheralAutoMode() {
+        if (externalInputAvailable && _ui.value.touchMode != TouchMode.Peripheral) {
+            peripheralAutoEngaged = true
+            _ui.update { it.copy(touchMode = TouchMode.Peripheral) }
+            syncCursorMode(TouchMode.Peripheral)
+        }
+    }
+
+    fun setPrivacyScreenEnabled(enabled: Boolean) {
+        setSessionSecurityPreference("privacy_screen", enabled) { it.copy(privacyScreenEnabled = enabled) }
+    }
+
+    fun setLockOnDisconnectEnabled(enabled: Boolean) {
+        setSessionSecurityPreference("lock_on_disconnect", enabled) { it.copy(lockOnDisconnectEnabled = enabled) }
+    }
+
+    private fun setSessionSecurityPreference(key: String, enabled: Boolean, update: (RcUiState) -> RcUiState) {
+        _ui.update(update)
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean(key, enabled)?.apply()
+        sessionCtrlExecutor.execute {
+            RcNative.nativeSetSessionSecurity(
+                _ui.value.privacyScreenEnabled,
+                _ui.value.lockOnDisconnectEnabled,
+            )
+        }
     }
 
     fun connectToDevice(
@@ -508,9 +600,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHz: Int = 60,
     ) {
         val gen = sessionGen.incrementAndGet()
+        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
         decoder.resetSession()
         audioPlayer.stopAndRelease()
-        val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
+        val phoneSpec = normalizeLandscapeDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
         // Mobile users routinely zoom in to inspect desktop text: start at native resolution
         // up to 4K (avoiding blurry non-integer downscaling like 2560x1440 -> 2260x1272) while
         // keeping fit_w/fit_h > 0 so the host's AutoSize can still step down on slow links.
@@ -539,8 +632,18 @@ class RcViewModel : ViewModel(), NativeCallback {
                 screenWidthPx,
                 screenHeightPx,
                 screenHz,
+                _ui.value.privacyScreenEnabled,
+                _ui.value.lockOnDisconnectEnabled,
             )
             if (err.isEmpty()) {
+                RcNative.nativeSetSessionSecurity(
+                    _ui.value.privacyScreenEnabled,
+                    _ui.value.lockOnDisconnectEnabled,
+                )
+                // A reconnect starts a fresh host session: re-assert the cursor
+                // mode so Peripheral keeps the real Windows pointer.
+                cursorModeSent = null
+                syncCursorMode(_ui.value.touchMode)
                 // Before the handshake goes out: the Hub preview starts at its low preset.
                 sendHostQualityNow()
             } else {
@@ -560,7 +663,13 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun reconnectActive(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int = 60) {
         val dev = _ui.value.activeDevice ?: return
+        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
         connectToDevice(dev, screenWidthPx, screenHeightPx, screenHz)
+    }
+
+    fun updatePhoneDisplaySpec(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int) {
+        val updated = normalizeLandscapeDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
+        _ui.update { current -> if (current.phoneSpec == updated) current else current.copy(phoneSpec = updated) }
     }
 
     fun enterFullscreen() {
@@ -580,12 +689,14 @@ class RcViewModel : ViewModel(), NativeCallback {
                 sendWatchWindowsNow()
             }
             syncHostQuality()
+            applyPeripheralAutoMode()
         }
     }
 
     fun returnToHub() {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
+            synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
             val needRestore = st.activeWindow != null
             _ui.update {
                 it.copy(
@@ -606,6 +717,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun disconnectAndReturnToDevices() {
         sessionGen.incrementAndGet()
+        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
+        cursorModeSent = null
         decoder.resetSession()
         audioPlayer.stopAndRelease()
         pendingLiveVolume.set(-1)
@@ -614,6 +727,43 @@ class RcViewModel : ViewModel(), NativeCallback {
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
         sessionCtrlExecutor.execute { RcNative.nativeDisconnect() }
+    }
+
+    /** Keeps the host session alive while the controller is away, with a hard timeout. */
+    fun temporarilyLeaveSession() {
+        val deadline = System.currentTimeMillis() + 5 * 60 * 1000L
+        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = deadline }
+        decoder.resetSession()
+        audioPlayer.stopAndRelease()
+        _ui.update {
+            it.withoutSession().copy(
+                activeDevice = it.activeDevice,
+                sessionPhase = SessionPhase.Paused,
+                phoneSpec = it.phoneSpec,
+            )
+        }
+        _liveStats.value = LiveStats()
+        _hostCursor.value = HostCursor()
+        sessionCtrlExecutor.execute {
+            RcNative.nativeReleaseAll()
+            sendWatchWindowsNow()
+            sendHostQualityNow()
+        }
+        viewModelScope.launch {
+            delay(5 * 60 * 1000L)
+            val stillAway = synchronized(temporaryLeaveGuard) {
+                temporaryLeaveDeadlineMs > 0L && System.currentTimeMillis() >= temporaryLeaveDeadlineMs
+            }
+            if (stillAway) {
+                mainHandler.post { disconnectAndReturnToDevices() }
+            }
+        }
+        showToast(resolveRcStrings(_ui.value.appLanguage).leaveRemoteToast)
+    }
+
+    /** Called when the user returns from the away screen; clears the auto-exit timer. */
+    fun cancelTemporaryLeave() {
+        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
@@ -684,6 +834,28 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeInstallVirtualDisplayDriver() }
     }
 
+    private val privacyTimeout = Runnable {
+        val st = _ui.value
+        if (st.pendingPrivacy != null) {
+            _ui.update { it.copy(pendingPrivacy = null) }
+            showToast(com.rc.android.ui.resolveRcStrings(st.appLanguage).privacyTimeout)
+        }
+    }
+
+    fun togglePrivacyScreen() {
+        val st = _ui.value
+        if (st.pendingPrivacy != null) return
+        if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED) {
+            openCreateVirtualDisplay(forNoDisplay = false)
+            return
+        }
+        val next = !st.privacyScreen
+        _ui.update { it.copy(vdisplayError = null, pendingPrivacy = next) }
+        mainHandler.removeCallbacks(privacyTimeout)
+        mainHandler.postDelayed(privacyTimeout, 15_000L)
+        ioExecutor.execute { RcNative.nativeSetPrivacyScreen(next) }
+    }
+
     fun selectMonitor(index: Int) {
         if (_ui.value.currentMonitorIndex != index) {
             decoder.markStreamSwitch()
@@ -718,6 +890,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             )
         }
         val inFullscreen = _ui.value.layer == AppLayer.Fullscreen
+        if (inFullscreen) applyPeripheralAutoMode()
         sessionCtrlExecutor.execute {
             RcNative.nativeFocusWindow(window.hwnd)
             if (inFullscreen) {
@@ -738,7 +911,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
-            next.mbpsPreset != prev.mbpsPreset
+            next.mbpsPreset != prev.mbpsPreset ||
+            next.viewScalePercent != prev.viewScalePercent
         ) {
             syncHostQuality()
         }
@@ -872,7 +1046,11 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun sendWatchWindowsNow() {
         synchronized(watchWindowsLock) {
-            val mode = if (_ui.value.layer == AppLayer.Hub) {
+            val st = _ui.value
+            val keepHomePreview = st.layer == AppLayer.Devices &&
+                st.activeDevice != null &&
+                st.sessionPhase == SessionPhase.Paused
+            val mode = if (st.layer == AppLayer.Hub || keepHomePreview) {
                 RcNative.WIN_WATCH_FULL
             } else {
                 RcNative.WIN_WATCH_OFF
@@ -895,14 +1073,22 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun sendHostQualityNow() {
         synchronized(hostQualityLock) {
             val st = _ui.value
-            if (st.layer == AppLayer.Hub) {
+            // Windows display scaling is independent of the stream preset:
+            // apply it even while the Hub preview is showing, otherwise
+            // tapping a percentage in the Hub quality sheet appears to do
+            // nothing until the user enters fullscreen.
+            RcNative.nativeSetDisplayScale(st.quality.viewScalePercent.coerceIn(100, 200))
+            val keepHomePreview = st.layer == AppLayer.Devices &&
+                st.activeDevice != null &&
+                st.sessionPhase == SessionPhase.Paused
+            if (st.layer == AppLayer.Hub || keepHomePreview) {
                 RcNative.nativeSetQuality(0, 0, HUB_PREVIEW_SHORT, HUB_PREVIEW_FPS, HUB_PREVIEW_KBPS, false, false)
                 return
             }
             val q = st.quality
             val (fitW, fitH, shortSide) = when (q.resPreset) {
                 0 -> Triple(3840, 2160, 0) // 自动：默认原生清晰度（上限 4K），弱网时电脑自动降档
-                1 -> Triple(0, 0, 0)       // 原生：锁定原始分辨率不降档
+                1 -> Triple(3840, 2160, 0)
                 else -> Triple(0, 0, q.resPreset.coerceIn(480, 2160))
             }
             val autoFps = q.fpsPreset == 0
@@ -919,12 +1105,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         val rawMbps = sp.getInt("mbps", 0)
         val rawRelayOnly = sp.getBoolean("relay_only", false)
         val rawShowStatsHud = sp.getBoolean("show_stats_hud", false)
+        val rawViewScale = sp.getInt("view_scale", 100)
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
             fpsPreset = if (rawFps in setOf(0, 30, 60, 120, 144)) rawFps else 0,
             mbpsPreset = if (rawMbps in setOf(0, 10, 20, 40, 80)) rawMbps else 0,
             relayOnly = rawRelayOnly,
             showStatsHud = rawShowStatsHud,
+            viewScalePercent = if (rawViewScale in setOf(100, 125, 150, 175, 200)) rawViewScale else 100,
         )
     }
 
@@ -935,11 +1123,16 @@ class RcViewModel : ViewModel(), NativeCallback {
             .putInt("mbps", q.mbpsPreset)
             .putBoolean("relay_only", q.relayOnly)
             .putBoolean("show_stats_hud", q.showStatsHud)
+            .putInt("view_scale", q.viewScalePercent)
             .apply()
     }
 
     /** Local input moves the cursor: draw the phone's own until the computer reports again. */
     private fun hideHostCursor() {
+        // Peripheral mode always shows the real Windows pointer: the host keeps
+        // reporting it even right after injection, so hiding it here would only
+        // flicker the arrow on every move.
+        if (_ui.value.touchMode == TouchMode.Peripheral || externalInputAvailable) return
         _hostCursor.update { it.copy(visible = false) }
     }
 
@@ -1101,6 +1294,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             maybeAutoOpenNoDisplay(
                 st.copy(
                     sessionPhase = phase,
+                    pendingPrivacy = if (phase == SessionPhase.Connected) st.pendingPrivacy else null,
                     sessionMessage = message,
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
@@ -1207,7 +1401,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         _ui.update { st ->
             val liveHwnds = list.mapTo(HashSet(list.size)) { it.hwnd }
-            val prunedThumbs = st.windowThumbs.filterKeys { it in liveHwnds }
+            val prunedThumbs = st.windowThumbs.filterKeys { it == 0L || it in liveHwnds }
             val nextActiveWindow = st.activeWindow?.let { cur ->
                 list.firstOrNull { it.hwnd == cur.hwnd }
             }
@@ -1215,6 +1409,15 @@ class RcViewModel : ViewModel(), NativeCallback {
                 windows = list,
                 windowThumbs = prunedThumbs,
                 activeWindow = nextActiveWindow,
+                deviceHomeSnapshots = st.activeDevice?.let { device ->
+                    val previous = st.deviceHomeSnapshots[device.id] ?: DeviceHomeSnapshot()
+                    st.deviceHomeSnapshots + (
+                        device.id to previous.copy(
+                            runningApps = list.take(6),
+                            preview = previous.preview ?: st.windowThumbs[0L] ?: st.windowThumbs.values.firstOrNull(),
+                        )
+                    )
+                } ?: st.deviceHomeSnapshots,
             )
         }
     }
@@ -1236,6 +1439,14 @@ class RcViewModel : ViewModel(), NativeCallback {
                     st.copy(
                         appIcons = st.appIcons + (appKey to imgBmp),
                         dockIcons = if (dockAsset != null) st.dockIcons + (appKey to dockAsset) else st.dockIcons,
+                        deviceHomeSnapshots = st.activeDevice?.let { device ->
+                            val previous = st.deviceHomeSnapshots[device.id] ?: DeviceHomeSnapshot()
+                            st.deviceHomeSnapshots + (
+                                device.id to previous.copy(
+                                    appIcons = previous.appIcons + (appKey to imgBmp),
+                                )
+                            )
+                        } ?: st.deviceHomeSnapshots,
                     )
                 }
             }
@@ -1251,10 +1462,20 @@ class RcViewModel : ViewModel(), NativeCallback {
                 BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
             }.getOrNull() ?: return@execute
             _ui.update { st ->
-                if (sessionGen.get() != gen || st.activeDevice == null || st.layer == AppLayer.Devices) {
+                if (sessionGen.get() != gen || st.activeDevice == null || (st.layer == AppLayer.Devices && hwnd != 0L)) {
                     st
                 } else {
-                    st.copy(windowThumbs = st.windowThumbs + (hwnd to bmp))
+                    st.copy(
+                        windowThumbs = st.windowThumbs + (hwnd to bmp),
+                        deviceHomeSnapshots = st.activeDevice?.let { device ->
+                            val previous = st.deviceHomeSnapshots[device.id] ?: DeviceHomeSnapshot()
+                            st.deviceHomeSnapshots + (
+                                device.id to previous.copy(
+                                    preview = if (hwnd == 0L) bmp else previous.preview ?: bmp,
+                                )
+                            )
+                        } ?: st.deviceHomeSnapshots,
+                    )
                 }
             }
         }
@@ -1265,6 +1486,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onHint(code: Int, message: String) {
+        Log.i("RcFingerprint", "hint code=$code message=$message")
+        if (code == HINT_LOCKED) onRemoteLocked()
         _ui.update { st ->
             val cleared = code != HINT_NO_DISPLAY
             val next = st.copy(
@@ -1276,6 +1499,127 @@ class RcViewModel : ViewModel(), NativeCallback {
             )
             maybeAutoOpenNoDisplay(next)
         }
+    }
+
+    private fun onRemoteLocked() {
+        val store = fingerprintUnlockStore ?: return
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        if (deviceId.isEmpty()) return
+        val enabled = store.enabled(deviceId)
+        val prompted = store.prompted(deviceId)
+        val hasPassword = store.hasPassword(deviceId)
+        Log.i(
+            "RcFingerprint",
+            "locked device=$deviceId enabled=$enabled hasPassword=$hasPassword prompted=$prompted",
+        )
+        _ui.update {
+            it.copy(
+                fingerprintUnlockEnabled = enabled,
+                fingerprintPasswordReady = hasPassword,
+                // If the saved password can no longer be decrypted, ask again
+                // even though the feature is still marked enabled in prefs.
+                fingerprintUnlockPrompt =
+                    (enabled && !hasPassword) ||
+                        !fingerprintPromptAlreadyHandled(enabled, prompted),
+                fingerprintConfiguredDeviceIds = store.configuredDeviceIds(),
+            )
+        }
+        if (enabled && hasPassword) {
+            fingerprintUnlockRequest()
+        }
+    }
+
+    fun dismissFingerprintUnlockPrompt() {
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        if (deviceId.isNotEmpty()) fingerprintUnlockStore?.setPrompted(deviceId, true)
+        _ui.update { it.copy(fingerprintUnlockPrompt = false) }
+    }
+
+    fun enableFingerprintUnlock(password: String) {
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        beginFingerprintSetup(deviceId, password)
+    }
+
+    fun beginFingerprintSetup(deviceId: String, password: String) {
+        if (deviceId.isEmpty() || password.isEmpty()) return
+        pendingUnlockDeviceId = deviceId
+        pendingUnlockPassword = password
+        _ui.update { it.copy(fingerprintSetupRequest = it.fingerprintSetupRequest + 1L) }
+    }
+
+    fun completeFingerprintSetup(biometricOk: Boolean) {
+        val store = fingerprintUnlockStore ?: return
+        val deviceId = pendingUnlockDeviceId
+        val password = pendingUnlockPassword
+        pendingUnlockDeviceId = ""
+        pendingUnlockPassword = ""
+        if (!biometricOk || deviceId.isEmpty() || password.isEmpty()) {
+            showToast(resolveRcStrings(_ui.value.appLanguage).fingerprintVerifyFailed)
+            return
+        }
+        store.savePassword(deviceId, password)
+        store.setEnabled(deviceId, true)
+        store.setPrompted(deviceId, true)
+        _ui.update {
+            it.copy(
+                fingerprintUnlockEnabled = it.activeDevice?.id == deviceId || it.fingerprintUnlockEnabled,
+                fingerprintPasswordReady = it.activeDevice?.id == deviceId || it.fingerprintPasswordReady,
+                fingerprintUnlockPrompt = false,
+                fingerprintConfiguredDeviceIds = store.configuredDeviceIds(),
+            )
+        }
+        showToast(resolveRcStrings(_ui.value.appLanguage).fingerprintSaved)
+        // A first-time setup from the lock screen should unlock immediately.
+        if (_ui.value.activeDevice?.id == deviceId && _ui.value.hintCode == HINT_LOCKED) {
+            biometricUnlockDevice(deviceId, password)
+        }
+    }
+
+    fun clearFingerprintUnlock(deviceId: String) {
+        val store = fingerprintUnlockStore ?: return
+        store.clearPassword(deviceId)
+        _ui.update {
+            it.copy(
+                fingerprintUnlockEnabled = if (it.activeDevice?.id == deviceId) false else it.fingerprintUnlockEnabled,
+                fingerprintPasswordReady = if (it.activeDevice?.id == deviceId) false else it.fingerprintPasswordReady,
+                fingerprintUnlockPrompt = false,
+                fingerprintConfiguredDeviceIds = store.configuredDeviceIds(),
+            )
+        }
+    }
+
+    fun fingerprintUnlockRequest() {
+        val store = fingerprintUnlockStore ?: return
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        if (deviceId.isEmpty() || !store.enabled(deviceId) || !store.hasPassword(deviceId)) return
+        if (!autoUnlockInFlight.compareAndSet(false, true)) return
+        showToast(resolveRcStrings(_ui.value.appLanguage).fingerprintPrompt)
+    }
+
+    fun completeFingerprintUnlock(biometricOk: Boolean, locked: Boolean = true) {
+        val store = fingerprintUnlockStore
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        Log.i(
+            "RcFingerprint",
+            "biometric ok=$biometricOk locked=$locked device=$deviceId hasPassword=${store?.hasPassword(deviceId)}",
+        )
+        if (store == null || !biometricOk || !locked ||
+            deviceId.isEmpty() || !store.hasPassword(deviceId)
+        ) {
+            autoUnlockInFlight.set(false)
+            return
+        }
+        biometricUnlockDevice(deviceId, store.password(deviceId))
+    }
+
+    private fun biometricUnlockDevice(deviceId: String, password: String) {
+        if (deviceId != _ui.value.activeDevice?.id || password.isEmpty()) {
+            autoUnlockInFlight.set(false)
+            return
+        }
+        sendText(password)
+        tapKey(0x1C)
+        autoUnlockInFlight.set(false)
     }
 
     override fun onNotice(message: String) {
@@ -1365,6 +1709,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (message.isNotEmpty()) {
             _ui.update { it.copy(vdisplayError = message) }
             mainHandler.post { showToast(message) }
+        }
+    }
+
+    override fun onPrivacyScreenState(on: Boolean, error: String) {
+        mainHandler.removeCallbacks(privacyTimeout)
+        _ui.update { it.copy(privacyScreen = on, pendingPrivacy = null) }
+        if (error.isNotEmpty()) {
+            mainHandler.post { showToast(error) }
         }
     }
 

@@ -64,9 +64,9 @@ pub struct ApplyUpdateArgs {
 pub fn manifest_urls() -> Vec<String> {
     let mut urls = Vec::with_capacity(2);
     if !CNB_REPO.is_empty() {
-        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/latest.json"));
+        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/latest-plus.json"));
     }
-    urls.push(format!("https://github.com/{GITHUB_REPO}/releases/latest/download/latest.json"));
+    urls.push(format!("https://github.com/{GITHUB_REPO}/releases/latest/download/latest-plus.json"));
     urls
 }
 
@@ -177,7 +177,7 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("TLS setup")?;
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .user_agent(format!("remote-control/{APP_VERSION}"))
+        .user_agent(format!("remote-control-plus/{APP_VERSION}"))
         .connect_timeout(Duration::from_secs(8))
         .timeout(timeout)
         .build()
@@ -553,7 +553,7 @@ mod tests {
             version: "0.3.1".into(),
             sha256: "0".repeat(64),
             notes: "test".into(),
-            urls: vec!["https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.1/remote-control.exe".into()],
+            urls: vec!["https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.1/remote-control-plus.exe".into()],
             sig: "fc107aa84f23e17d30fa3bdf4088801a508d40269e7465e2eb3ce6aa70f24c5319a42156cd07255f733fe97c20832466d13a9c8feb9381510362f2076f27ae0c".into(),
         };
         verify_manifest_with_key(&m, UPDATE_PUBLIC_KEY_HEX).expect("valid signature");

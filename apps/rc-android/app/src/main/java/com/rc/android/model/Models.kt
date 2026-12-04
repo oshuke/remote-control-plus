@@ -2,6 +2,7 @@ package com.rc.android.model
 
 import androidx.compose.ui.graphics.ImageBitmap
 import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class AppLayer {
     Devices,
@@ -9,9 +10,25 @@ enum class AppLayer {
     Fullscreen,
 }
 
+/**
+ * The device list follows the hardware orientation; the remote-desktop layers
+ * (Hub preview and Fullscreen) are always landscape so the PC aspect ratio and
+ * the on-screen controls match the desktop experience.
+ */
+enum class ScreenOrientationPolicy {
+    FollowDevice,
+    Landscape,
+}
+
+fun orientationPolicyForLayer(layer: AppLayer): ScreenOrientationPolicy = when (layer) {
+    AppLayer.Devices -> ScreenOrientationPolicy.FollowDevice
+    AppLayer.Hub, AppLayer.Fullscreen -> ScreenOrientationPolicy.Landscape
+}
+
 enum class TouchMode {
-    Trackpad,
     Direct,
+    Trackpad,
+    Peripheral,
 }
 
 enum class ThemeMode(val prefValue: String) {
@@ -96,10 +113,17 @@ data class DeviceItem(
         }
 }
 
+data class DeviceHomeSnapshot(
+    val preview: ImageBitmap? = null,
+    val runningApps: List<RunningWindowItem> = emptyList(),
+    val appIcons: Map<String, ImageBitmap> = emptyMap(),
+)
+
 const val VDISP_KIND_NONE = 0
 const val VDISP_KIND_PERSISTENT = 1
 const val VDISP_KIND_TEMP = 2
 const val VDISP_KIND_AUTO = 3
+const val VDISP_KIND_SESSION = 4
 
 const val VDRIVER_NOT_INSTALLED = 0
 const val VDRIVER_INSTALLING = 1
@@ -107,6 +131,7 @@ const val VDRIVER_INSTALLED = 2
 const val VDRIVER_FAILED = 3
 
 const val HINT_NO_DISPLAY = 1
+const val HINT_LOCKED = 3
 const val HINT_RDP = 4
 const val MAX_VIRTUAL_DISPLAYS = 4
 
@@ -137,6 +162,7 @@ data class MonitorInfo(
             VDISP_KIND_PERSISTENT -> "常驻"
             VDISP_KIND_TEMP -> "临时"
             VDISP_KIND_AUTO -> "自动"
+            VDISP_KIND_SESSION -> "会话"
             else -> ""
         }
 
@@ -214,6 +240,8 @@ data class QualityPrefs(
     val relayOnly: Boolean = false,
     /** 全屏界面常驻显示实时帧率与延迟角标 */
     val showStatsHud: Boolean = false,
+    /** 远程内容缩放（100 / 125 / 150 / 175 / 200），缩小远端渲染分辨率让文字变大，不放大视频画面 */
+    val viewScalePercent: Int = 100,
 )
 
 data class AudioState(
@@ -272,15 +300,30 @@ data class PhoneDisplaySpec(
 )
 
 fun normalizePhoneDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneDisplaySpec {
-    val long = maxOf(screenW, screenH)
-    val short = minOf(screenW, screenH)
-    val (w, h) = if (long >= 640 && short >= 480) {
-        (long.coerceIn(1280, 3840) and 1.inv()) to (short.coerceIn(720, 2160) and 1.inv())
+    val rawW = screenW.coerceAtLeast(1)
+    val rawH = screenH.coerceAtLeast(1)
+    val long = maxOf(rawW, rawH).toDouble()
+    val short = minOf(rawW, rawH).toDouble()
+    val scaleMin = maxOf(1280.0 / long, 720.0 / short)
+    val scaleMax = minOf(3840.0 / long, 2160.0 / short)
+    // Normal phone/tablet aspect ratios can always satisfy both side ranges. An
+    // extreme desktop-like ratio cannot, so keep the old 16:9 fallback.
+    val (w, h) = if (rawW >= 480 && rawH >= 480 && scaleMin <= scaleMax) {
+        val scale = 1.0.coerceIn(scaleMin, scaleMax)
+        ((rawW * scale).roundToInt() and 1.inv()) to
+            ((rawH * scale).roundToInt() and 1.inv())
     } else {
         1920 to 1080
     }
     val hz = if (screenHz >= 60) screenHz.coerceIn(60, 240) else 60
     return PhoneDisplaySpec(width = w, height = h, hz = hz)
+}
+
+/** Remote sessions always run landscape, even when the phone was held upright on connect. */
+fun normalizeLandscapeDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneDisplaySpec {
+    val w = screenW.coerceAtLeast(1)
+    val h = screenH.coerceAtLeast(1)
+    return normalizePhoneDisplaySpec(maxOf(w, h), minOf(w, h), screenHz)
 }
 
 /** The host's rule (`vdisplay::validate_spec`): long side 1280–3840, short side 720–2160, either orientation. */
@@ -332,11 +375,20 @@ data class RcUiState(
     val ownRelayCount: Int = 0,
     val ownRelays: List<OwnRelay> = emptyList(),
     val devices: List<DeviceItem> = emptyList(),
+    val deviceHomeSnapshots: Map<String, DeviceHomeSnapshot> = emptyMap(),
+    val externalMouseAvailable: Boolean = false,
     val activeDevice: DeviceItem? = null,
     val sessionPhase: SessionPhase = SessionPhase.Idle,
     val sessionMessage: String = "",
     val streamMeta: StreamMeta = StreamMeta(),
     val quality: QualityPrefs = QualityPrefs(),
+    val privacyScreenEnabled: Boolean = false,
+    val lockOnDisconnectEnabled: Boolean = true,
+    val fingerprintUnlockEnabled: Boolean = false,
+    val fingerprintUnlockPrompt: Boolean = false,
+    val fingerprintPasswordReady: Boolean = false,
+    val fingerprintConfiguredDeviceIds: Set<String> = emptySet(),
+    val fingerprintSetupRequest: Long = 0L,
     val audio: AudioState = AudioState(),
     val monitors: List<MonitorInfo> = emptyList(),
     val currentMonitorIndex: Int = 0,
@@ -345,6 +397,8 @@ data class RcUiState(
     val vdriverStatus: Int = VDRIVER_NOT_INSTALLED,
     val vdriverError: String = "",
     val vdisplayError: String? = null,
+    val privacyScreen: Boolean = false,
+    val pendingPrivacy: Boolean? = null,
     val vdisplayPref: VdisplayPref = VdisplayPref(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
     val createDisplayOpen: Boolean = false,
@@ -358,7 +412,7 @@ data class RcUiState(
     val pasteFeedback: PasteFeedback? = null,
     val pasteBusy: Boolean = false,
     val hasFirstFrame: Boolean = false,
-    val touchMode: TouchMode = TouchMode.Trackpad,
+    val touchMode: TouchMode = TouchMode.Direct,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
@@ -385,6 +439,8 @@ data class RcUiState(
         vdriverStatus = VDRIVER_NOT_INSTALLED,
         vdriverError = "",
         vdisplayError = null,
+        privacyScreen = false,
+        pendingPrivacy = null,
         vdisplayPref = VdisplayPref(),
         createDisplayOpen = false,
         createDisplayForNoDisplay = false,
@@ -395,7 +451,7 @@ data class RcUiState(
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
-        touchMode = TouchMode.Trackpad,
+        touchMode = TouchMode.Direct,
         cursorGlyphs = emptyMap(),
         currentCursorId = 0,
         cursorVisible = true,

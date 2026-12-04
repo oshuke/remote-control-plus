@@ -98,8 +98,13 @@ internal fun shouldForwardHardwareKeyToRemote(
     keyCode: Int,
 ): Boolean {
     if (!isFullscreen || editTextFocused) return false
-    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource) return false
+    if (deviceId <= 0 || !hasDevice || isVirtualDevice) return false
     if ((flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false
+    // Some Bluetooth keyboard stacks report the Windows/Meta key without
+    // SOURCE_KEYBOARD even though it is real hardware. Never let Android's
+    // navigation layer swallow that key while a remote desktop is in front.
+    val windowsShellKey = isWindowsShellKey(keyCode)
+    if (!isKeyboardSource && !windowsShellKey) return false
     return keyCode != KeyEvent.KEYCODE_BACK &&
         keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
         keyCode != KeyEvent.KEYCODE_VOLUME_DOWN

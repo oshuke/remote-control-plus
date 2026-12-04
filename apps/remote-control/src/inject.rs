@@ -263,7 +263,10 @@ impl Injector {
 
     pub fn move_to(&mut self, x: u16, y: u16) {
         let (px, py) = self.to_desktop(x, y);
-        self.refresh_virtual_desktop(false);
+        // Display topology may change immediately after a virtual screen or
+        // privacy-screen transition. Refresh before every absolute move so
+        // the injected position and the reported host cursor share bounds.
+        self.refresh_virtual_desktop(true);
         let (ax, ay) = desktop_to_absolute(&self.virt, px, py);
         send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
     }

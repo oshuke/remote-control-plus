@@ -327,6 +327,8 @@ pub struct VdisplayHello {
     pub saved_spec: VdisplaySpec,
     pub last_display_id: String,
     pub read_only: bool,
+    pub privacy_screen: bool,
+    pub lock_on_disconnect: bool,
 }
 
 impl VdisplayHello {
@@ -334,7 +336,10 @@ impl VdisplayHello {
         self.auto_spec.write(w);
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
-        w.str(&self.last_display_id).u8(self.read_only as u8);
+        w.str(&self.last_display_id)
+            .u8(self.read_only as u8)
+            .u8(self.privacy_screen as u8)
+            .u8(self.lock_on_disconnect as u8);
     }
 
     fn read(r: &mut R) -> Result<Self> {
@@ -344,6 +349,8 @@ impl VdisplayHello {
             saved_spec: VdisplaySpec::read(r)?,
             last_display_id: r.str()?,
             read_only: r.u8()? != 0,
+            privacy_screen: r.u8()? != 0,
+            lock_on_disconnect: r.u8()? != 0,
         })
     }
 }
@@ -499,6 +506,23 @@ pub enum Msg {
     HostAudioState { volume: u8, muted: bool },
     /// Viewer -> host: move top-level window `hwnd` onto display `monitor` and bring it to front.
     MoveWindowToMonitor { hwnd: u64, monitor: u8 },
+    /// Viewer -> host: security options for this control session.
+    SessionSecurity { privacy_screen: bool, lock_on_disconnect: bool },
+    /// Host -> viewer: whether the requested session security options were applied.
+    SessionSecurityResult { ok: bool, message: String },
+    /// Viewer -> host: turn the active privacy screen on or off.
+    SetPrivacyScreen { on: bool },
+    /// Host -> viewer: current privacy screen state and an optional error.
+    PrivacyScreenState { on: bool, error: String },
+    /// Viewer -> host: in Peripheral mode the viewer draws the host cursor
+    /// shape/position itself, so the host must keep reporting pointer moves
+    /// even while remote input is being injected.
+    CursorMode { host: bool },
+    /// Viewer -> host: apply Windows display scaling (DPI) in percent.
+    /// This is the same per-monitor setting as Settings > Display > Scale.
+    DisplayScale { percent: u16 },
+    /// Host -> viewer: a one-line status message worth showing to the user.
+    Notice { message: String },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -523,6 +547,7 @@ pub const VDISP_KIND_NONE: u8 = 0;
 pub const VDISP_KIND_PERSISTENT: u8 = 1;
 pub const VDISP_KIND_TEMP: u8 = 2;
 pub const VDISP_KIND_AUTO: u8 = 3;
+pub const VDISP_KIND_SESSION: u8 = 4;
 
 pub const VDRIVER_NOT_INSTALLED: u8 = 0;
 pub const VDRIVER_INSTALLING: u8 = 1;
@@ -720,6 +745,13 @@ impl Msg {
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
+            Msg::SessionSecurity { .. } => 85,
+            Msg::SessionSecurityResult { .. } => 86,
+            Msg::SetPrivacyScreen { .. } => 87,
+            Msg::PrivacyScreenState { .. } => 88,
+            Msg::CursorMode { .. } => 89,
+            Msg::DisplayScale { .. } => 90,
+            Msg::Notice { .. } => 91,
         }
     }
 
@@ -897,6 +929,27 @@ impl Msg {
             Msg::MoveWindowToMonitor { hwnd, monitor } => {
                 w.u64(*hwnd).u8(*monitor);
             }
+            Msg::SessionSecurity { privacy_screen, lock_on_disconnect } => {
+                w.u8(*privacy_screen as u8).u8(*lock_on_disconnect as u8);
+            }
+            Msg::SessionSecurityResult { ok, message } => {
+                w.u8(*ok as u8).long_str(message);
+            }
+            Msg::SetPrivacyScreen { on } => {
+                w.u8(*on as u8);
+            }
+            Msg::PrivacyScreenState { on, error } => {
+                w.u8(*on as u8).long_str(error);
+            }
+            Msg::CursorMode { host } => {
+                w.u8(*host as u8);
+            }
+            Msg::DisplayScale { percent } => {
+                w.u16(*percent);
+            }
+            Msg::Notice { message } => {
+                w.long_str(message);
+            }
         }
         let len = (w.0.len() - 4) as u32;
         w.0[..4].copy_from_slice(&len.to_be_bytes());
@@ -1052,6 +1105,13 @@ impl Msg {
             82 => Msg::WatchWindows { mode: r.u8()? },
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
+            85 => Msg::SessionSecurity { privacy_screen: r.u8()? != 0, lock_on_disconnect: r.u8()? != 0 },
+            86 => Msg::SessionSecurityResult { ok: r.u8()? != 0, message: r.long_str()? },
+            87 => Msg::SetPrivacyScreen { on: r.u8()? != 0 },
+            88 => Msg::PrivacyScreenState { on: r.u8()? != 0, error: r.long_str()? },
+            89 => Msg::CursorMode { host: r.u8()? != 0 },
+            90 => Msg::DisplayScale { percent: r.u16()? },
+            91 => Msg::Notice { message: r.long_str()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1089,6 +1149,8 @@ mod tests {
                     saved_spec: VdisplaySpec { width: 3440, height: 1440, hz: 100, dpi_percent: 100 },
                     last_display_id: r"\\.\DISPLAY1".into(),
                     read_only: true,
+                    privacy_screen: true,
+                    lock_on_disconnect: true,
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
@@ -1145,6 +1207,15 @@ mod tests {
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_INSTALLED, error: String::new() },
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error: "denied".into() },
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
+            Msg::SetPrivacyScreen { on: true },
+            Msg::SetPrivacyScreen { on: false },
+            Msg::PrivacyScreenState { on: true, error: String::new() },
+            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into() },
+            Msg::CursorMode { host: true },
+            Msg::CursorMode { host: false },
+            Msg::DisplayScale { percent: 125 },
+            Msg::DisplayScale { percent: 200 },
+            Msg::Notice { message: "显示缩放已设置为 125%".into() },
             Msg::TextInput { text: "你好世界 👋 hello\nline2".into() },
             Msg::Windows {
                 list: vec![WindowDesc {
@@ -1187,6 +1258,9 @@ mod tests {
             Msg::WatchWindows { mode: WIN_WATCH_LIST },
             Msg::WatchWindows { mode: WIN_WATCH_FULL },
             Msg::MoveWindowToMonitor { hwnd: 0x0012_3456, monitor: 2 },
+            Msg::SessionSecurity { privacy_screen: true, lock_on_disconnect: true },
+            Msg::SessionSecurity { privacy_screen: false, lock_on_disconnect: true },
+            Msg::SessionSecurityResult { ok: false, message: "隐私屏不受支持".into() },
         ];
         for m in all {
             let e = m.encode();

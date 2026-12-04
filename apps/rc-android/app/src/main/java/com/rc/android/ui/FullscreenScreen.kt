@@ -6,6 +6,8 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.MotionEvent
+import android.view.KeyEvent
 import android.view.Surface
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -69,13 +71,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DevicesOther
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -119,6 +121,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -127,6 +130,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
@@ -171,10 +175,16 @@ private data class ScrollChevronGeometry(
 )
 
 private typealias ModState = KeyBarModState
+internal typealias HardwareMouseMapper = (Float, Float, Boolean) -> Pair<Float, Float>?
+
+/** Viewer-owned absolute cursor mapping for external mice and touchpads. */
+fun interface HardwarePointerSink {
+    fun moveBy(dx: Float, dy: Float): Boolean
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
-fun FullscreenScreen(
+internal fun FullscreenScreen(
     state: RcUiState,
     liveStats: State<LiveStats>,
     hostCursor: State<HostCursor>,
@@ -182,7 +192,6 @@ fun FullscreenScreen(
     onMenuExpandedChange: (Boolean) -> Unit,
     onReturnToHub: () -> Unit,
     onDisconnect: () -> Unit,
-    onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
@@ -195,8 +204,11 @@ fun FullscreenScreen(
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
+    onTogglePrivacyScreen: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
+    onRegisterHardwareMouseMapper: (HardwareMouseMapper?) -> Unit,
+    onRegisterHardwarePointerSink: (HardwarePointerSink?) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
     onWheel: (Int, Boolean) -> Unit,
     onSendText: (String) -> Unit,
@@ -206,6 +218,11 @@ fun FullscreenScreen(
     onShowToast: (String) -> Unit,
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
+    onExternalPointerEvent: (MotionEvent) -> Boolean,
+    mouseTextTarget: MouseTextTarget?,
+    onExternalKeyEvent: (KeyEvent) -> Boolean,
+    onOpenSystemKeyFilterSettings: () -> Unit,
+    externalMouseAvailable: Boolean,
     initialInputBarOpen: Boolean = false,
 ) {
     val c = RcThemeColors.current
@@ -327,12 +344,18 @@ fun FullscreenScreen(
     }
 
     var videoContainerSize by remember { mutableStateOf(IntSize.Zero) }
+    // User-selected picture scale (100..200%) is the baseline; pinch adds on top.
+    val baseScale = 1f
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
 
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
+    // Once the user moves the pointer, the viewer is authoritative. Host cursor
+    // reports only seed the initial position; they never drag the local cursor.
+    var localCursorMoved by remember { mutableStateOf(false) }
+    var videoCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val scope = rememberCoroutineScope()
 
@@ -352,6 +375,31 @@ fun FullscreenScreen(
     // The "hold reached" buzz: a heavy click the hand clearly feels, unlike the light
     // long-press haptic some phones barely play.
     val context = LocalContext.current
+    val localView = LocalView.current
+    val defaultPointerIcon = remember(localView) { localView.pointerIcon }
+    var textTargetCurrent by remember(mouseTextTarget) { mutableStateOf(false) }
+    LaunchedEffect(mouseTextTarget) {
+        if (mouseTextTarget == null) return@LaunchedEffect
+        val remaining = mouseTextTarget.expiresAtMs - SystemClock.uptimeMillis()
+        if (remaining <= 0L) return@LaunchedEffect
+        textTargetCurrent = true
+        delay(remaining)
+        textTargetCurrent = false
+    }
+    val textTargetMatches by remember(hostCursor, mouseTextTarget) {
+        derivedStateOf { mouseTextTarget?.matches(hostCursor.value) == true }
+    }
+    val cursorGlyph = if (textTargetCurrent && textTargetMatches && state.cursorVisible && state.cursorMetaKind == 2) {
+        state.cursorGlyphs[state.currentCursorId]
+    } else null
+    val windowsArrow = remember { windowsPointerIcon(null) }
+    val nativePointerIcon = remember(cursorGlyph) { cursorGlyph?.let(::windowsPointerIcon) ?: windowsArrow }
+    DisposableEffect(localView, nativePointerIcon) {
+        localView.pointerIcon = nativePointerIcon
+        onDispose {
+            localView.pointerIcon = defaultPointerIcon
+        }
+    }
     val vibrator = remember(context) {
         if (Build.VERSION.SDK_INT >= 31) {
             context.getSystemService(VibratorManager::class.java)?.defaultVibrator
@@ -374,6 +422,17 @@ fun FullscreenScreen(
     // re-frame the view or move the cursor back to the window's centre. Reset per window/monitor.
     // (A plain state, not keyed, so gesture handlers that outlive a window switch still see it.)
     var userAdjustedViewport by remember { mutableStateOf(false) }
+    LaunchedEffect(baseScale) {
+        zoomScale = baseScale
+        panX = 0f
+        panY = 0f
+        userAdjustedViewport = false
+    }
+    LaunchedEffect(state.touchMode) {
+        // Re-seed from the real Windows pointer after switching modes, then
+        // let the viewer own the next movement. Never snap back mid-gesture.
+        localCursorMoved = false
+    }
     LaunchedEffect(state.activeWindow?.hwnd, state.currentMonitorIndex) {
         userAdjustedViewport = false
     }
@@ -383,7 +442,7 @@ fun FullscreenScreen(
         val win = state.activeWindow
         if (win == null) {
             if (!userAdjustedViewport) {
-                zoomScale = 1f
+                zoomScale = baseScale
                 panX = 0f
                 panY = 0f
             }
@@ -391,7 +450,7 @@ fun FullscreenScreen(
         }
         if (userAdjustedViewport) return
         if (!win.hasBounds || win.monitor != state.currentMonitorIndex) {
-            zoomScale = 1f
+            zoomScale = baseScale
             panX = 0f
             panY = 0f
             return
@@ -413,7 +472,7 @@ fun FullscreenScreen(
             sh = focusSh,
         )
         if (focus != null) {
-            zoomScale = focus.zoomScale
+            zoomScale = focus.zoomScale.coerceAtMost(6f)
             panX = focus.panX
             panY = focus.panY
             cursorNormX = (win.rx + win.rw * 0.5f).coerceIn(0f, 1f)
@@ -526,8 +585,10 @@ fun FullscreenScreen(
             if ((coveredPx <= 0 && topCoveredPx <= 0) || videoContainerSize.height <= 0) {
                 0f
             } else {
-                val focusNormX = if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX
-                val focusNormY = if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY
+                val focusNormX =
+                    if (touchGestureMode(state.touchMode) == TouchMode.Direct) lastTapNormX else cursorNormX
+                val focusNormY =
+                    if (touchGestureMode(state.touchMode) == TouchMode.Direct) lastTapNormY else cursorNormY
                 val ch = videoContainerSize.height.toFloat()
                 val curScreen = mapStreamToScreen(
                     nx = focusNormX,
@@ -589,7 +650,7 @@ fun FullscreenScreen(
         py = liveEffectivePanY(),
     )
 
-    fun liveMapToStream(offset: Offset): Pair<Float, Float>? = mapScreenToStream(
+    fun liveMapToStream(offset: Offset, clampToStream: Boolean = true): Pair<Float, Float>? = mapScreenToStream(
         offset = offset,
         cw = videoContainerSize.width.toFloat(),
         ch = videoContainerSize.height.toFloat(),
@@ -598,6 +659,7 @@ fun FullscreenScreen(
         scale = zoomScale,
         px = panX,
         py = liveEffectivePanY(),
+        clampToStream = clampToStream,
     )
 
     fun liveClampPan(px: Float, py: Float, scale: Float): Pair<Float, Float> = clampPanOffset(
@@ -611,7 +673,7 @@ fun FullscreenScreen(
     )
 
     fun liveAutoPanForCursor(nx: Float, ny: Float) {
-        if (zoomScale <= 1.02f) return
+        if (zoomScale <= baseScale + 0.02f) return
         val pos = liveStreamToScreen(nx, ny) ?: return
         val cw = videoContainerSize.width.toFloat()
         val ch = videoContainerSize.height.toFloat()
@@ -625,6 +687,53 @@ fun FullscreenScreen(
             val (cx, cy) = liveClampPan(nextPanX, nextPanY, zoomScale)
             panX = cx
             panY = cy
+        }
+    }
+
+    val currentHardwareMouseMapper by rememberUpdatedState<HardwareMouseMapper> { screenX, screenY, clampToStream ->
+        videoCoordinates?.takeIf { it.isAttached }?.let { coordinates ->
+            liveMapToStream(coordinates.screenToLocal(Offset(screenX, screenY)), clampToStream)
+        }
+    }
+    val currentHardwarePointerSink by rememberUpdatedState(HardwarePointerSink { dx, dy ->
+        val next = offsetCursorNormByScreenDelta(
+            nx = cursorNormX,
+            ny = cursorNormY,
+            dx = dx,
+            dy = dy,
+            cw = videoContainerSize.width.toFloat(),
+            ch = videoContainerSize.height.toFloat(),
+            sw = currentState.streamMeta.width,
+            sh = currentState.streamMeta.height,
+            scale = zoomScale,
+        ) ?: return@HardwarePointerSink false
+        localCursorMoved = true
+        cursorNormX = next.first
+        cursorNormY = next.second
+        currentOnMouseMove(next.first, next.second)
+        true
+    })
+    DisposableEffect(Unit) {
+        onRegisterHardwareMouseMapper { x, y, clampToStream -> currentHardwareMouseMapper(x, y, clampToStream) }
+        onRegisterHardwarePointerSink { dx, dy -> currentHardwarePointerSink.moveBy(dx, dy) }
+        onDispose {
+            onRegisterHardwareMouseMapper(null)
+            onRegisterHardwarePointerSink(null)
+        }
+    }
+
+    if (!externalMouseAvailable) {
+        val reportedCursor = hostCursor.value
+        LaunchedEffect(reportedCursor.visible, reportedCursor.normX, reportedCursor.normY) {
+            if (reportedCursor.visible) {
+                if (shouldFollowHostCursor(currentState.touchMode)) {
+                    localCursorMoved = false
+                }
+                if (!localCursorMoved) {
+                    cursorNormX = reportedCursor.normX
+                    cursorNormY = reportedCursor.normY
+                }
+            }
         }
     }
 
@@ -657,6 +766,7 @@ fun FullscreenScreen(
         val step = 1.15f * curveGain * winPxPerScreenPx
         val nextX = (cursorNormX + dx * step / sw).coerceIn(0f, 1f)
         val nextY = (cursorNormY + dy * step / sh).coerceIn(0f, 1f)
+        localCursorMoved = true
         cursorNormX = nextX
         cursorNormY = nextY
         liveAutoPanForCursor(nextX, nextY)
@@ -672,7 +782,7 @@ fun FullscreenScreen(
     ) {
         userAdjustedViewport = true
         val ratio = if (prevSpan > 1f) (span / prevSpan).coerceIn(0.75f, 1.35f) else 1f
-        val newScale = (zoomScale * ratio).coerceIn(1f, 6.0f)
+        val newScale = (zoomScale * ratio).coerceIn(baseScale, 6.0f)
         val cw = videoContainerSize.width.toFloat().coerceAtLeast(1f)
         val ch = videoContainerSize.height.toFloat().coerceAtLeast(1f)
         val dx = if (prevCentroid != null) centroid.x - prevCentroid.x else 0f
@@ -680,8 +790,8 @@ fun FullscreenScreen(
         val scaleFactor = if (zoomScale > 0f) newScale / zoomScale else 1f
         val rawPanX = (panX - (centroid.x - cw * 0.5f)) * scaleFactor + (centroid.x - cw * 0.5f) + dx
         val rawPanY = (panY - (centroid.y - ch * 0.5f)) * scaleFactor + (centroid.y - ch * 0.5f) + dy
-        if (newScale <= 1.02f) {
-            zoomScale = 1f
+        if (newScale <= baseScale + 0.02f) {
+            zoomScale = baseScale
             panX = 0f
             panY = 0f
         } else {
@@ -705,7 +815,7 @@ fun FullscreenScreen(
     }
 
     fun computeEdgeAutoPanTarget(pos: Offset): Pair<Float, Float>? {
-        if (zoomScale <= 1.02f) return null
+        if (zoomScale <= baseScale + 0.02f) return null
         val cw = videoContainerSize.width.toFloat()
         val ch = videoContainerSize.height.toFloat()
         if (cw <= 0f || ch <= 0f) return null
@@ -857,9 +967,10 @@ fun FullscreenScreen(
                 }
 
                 // 2. Direct Touch Mode
-                //    1-finger tap = left-click, 1-finger drag = immediate left-drag,
-                //    1-finger long-press (350ms) / 2-finger tap = right-click, 2-finger pinch/drag = zoom & pan.
-                val useDirect = allowDirectMultiTouch && currentState.touchMode == TouchMode.Direct
+                //    1-finger tap = left-click, swipe = page scroll,
+                //    long-press then move = left-button drag, stationary long-press /
+                //    2-finger tap = right-click, 2-finger pinch/drag = zoom & pan.
+                val useDirect = allowDirectMultiTouch && touchGestureMode(currentState.touchMode) == TouchMode.Direct
 
                 if (useDirect) {
                     trackpadCtrl.flushPendingTap()
@@ -963,11 +1074,6 @@ fun FullscreenScreen(
 
                 // 3. Precision Trackpad Mode (laptop Precision Touchpad: deferred Tap 1 for tap-and-drag,
                 //    no cursor fling, long-press / 2-finger tap = right-click, 2-finger pinch/pan canvas)
-                // The mouse at the computer may have moved the cursor: start from where it shows.
-                hostCursor.value.takeIf { it.visible }?.let {
-                    cursorNormX = it.normX
-                    cursorNormY = it.normY
-                }
                 trackpadCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
                 try {
                     while (true) {
@@ -998,9 +1104,13 @@ fun FullscreenScreen(
 
     @Composable
     fun CursorOverlay() {
-        val showLocalCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
-        val showHostCursor = hostCursorVisible
-        val showCursor = showLocalCursor || showHostCursor
+        if (externalMouseAvailable) return
+        val showLocalCursor = state.touchMode == TouchMode.Trackpad
+        val showCursor = when (state.touchMode) {
+            TouchMode.Peripheral -> hostCursorVisible
+            TouchMode.Trackpad -> showLocalCursor
+            TouchMode.Direct -> false
+        }
         val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
         if (!showCursor || !hasContainer) return
         val glyph = state.cursorGlyphs[state.currentCursorId]
@@ -1039,10 +1149,7 @@ fun FullscreenScreen(
                 filterQuality = FilterQuality.Medium,
                 modifier = Modifier
                     .offset {
-                        val hc = hostCursor.value
-                        val curX = if (hc.visible) hc.normX else cursorNormX
-                        val curY = if (hc.visible) hc.normY else cursorNormY
-                        val pos = liveStreamToScreen(curX, curY)
+                        val pos = liveStreamToScreen(cursorNormX, cursorNormY)
                         if (pos != null) {
                             IntOffset(
                                 (pos.x - hotShiftX).roundToInt(),
@@ -1060,10 +1167,7 @@ fun FullscreenScreen(
         } else {
             val arrowPath = remember { Path() }
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val hc = hostCursor.value
-                val curX = if (hc.visible) hc.normX else cursorNormX
-                val curY = if (hc.visible) hc.normY else cursorNormY
-                val pos = liveStreamToScreen(curX, curY) ?: return@Canvas
+                val pos = liveStreamToScreen(cursorNormX, cursorNormY) ?: return@Canvas
                 // No shape from the host yet: a Windows arrow is ~17 px tall at 100% scale
                 // (path height is 1.12 × s).
                 val s = maxOf(17f * hostToScreen, minCursorSidePx * 0.6f) / 1.12f
@@ -1116,6 +1220,7 @@ fun FullscreenScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { videoCoordinates = it }
                 .onSizeChanged { newSize ->
                     videoContainerSize = newSize
                     applyInitialWindowFocus(newSize)
@@ -1130,6 +1235,9 @@ fun FullscreenScreen(
                 panX = panX,
                 panY = liveEffectivePanY(),
                 cornerRadius = 0.dp,
+                pointerIcon = nativePointerIcon,
+                onExternalPointerEvent = onExternalPointerEvent,
+                onExternalKeyEvent = onExternalKeyEvent,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
@@ -1230,27 +1338,45 @@ fun FullscreenScreen(
 
                     CapsuleDivider()
 
-                    val isTrackpad = state.touchMode == TouchMode.Trackpad
+                    val controlMode = state.touchMode
+                    // Direct and Peripheral share the same touch gestures. Show
+                    // one merged Direct entry instead of exposing Peripheral as
+                    // a separate mode.
+                    val displayMode = if (controlMode == TouchMode.Peripheral) {
+                        TouchMode.Direct
+                    } else {
+                        controlMode
+                    }
                     CapsuleItem(
                         g = capsuleGrow,
-                        contentDescription = if (s.isEn) "Switch touch mode" else "切换触控模式",
+                        contentDescription = s.fsSwitchMode,
                         horizontalPadding = 11.dp,
                         onClick = {
                             lastCapsuleTouchMs = System.currentTimeMillis()
-                            val next = if (isTrackpad) TouchMode.Direct else TouchMode.Trackpad
+                            val next = nextTouchMode(controlMode)
                             onSetTouchMode(next)
                             onShowToast(
-                                if (next == TouchMode.Trackpad) {
-                                    if (s.isEn) {
-                                        "Trackpad: 1-finger cursor, 2-finger pinch/pan, bottom-right wheel to scroll"
-                                    } else {
-                                        "触控板：单指移光标，双指缩放拖动，右下轮盘滚动"
+                                when (next) {
+                                    TouchMode.Trackpad -> {
+                                        if (s.isEn) {
+                                            "Trackpad: 1-finger cursor, 2-finger pinch/pan, bottom-right wheel to scroll"
+                                        } else {
+                                            "触控板：单指移光标，双指缩放拖动，右下轮盘滚动"
+                                        }
                                     }
-                                } else {
-                                    if (s.isEn) {
-                                        "Touch: tap directly, 2-finger pinch/pan, bottom-right wheel to scroll"
-                                    } else {
-                                        "直触：点哪按哪，双指缩放拖动，右下轮盘滚动"
+                                    TouchMode.Direct -> {
+                                        if (s.isEn) {
+                                            "Touch: swipe to scroll, tap to select, long-press for the context menu"
+                                        } else {
+                                            "直触：单指滑动滚动页面，点击选择，长按打开右键菜单"
+                                        }
+                                    }
+                                    TouchMode.Peripheral -> {
+                                        if (s.isEn) {
+                                            "Peripheral: mouse, wheel and keyboard drive the PC directly; the touch screen still taps and drags"
+                                        } else {
+                                            "外设：鼠标、滚轮和键盘直接控制电脑，屏幕仍可点按和拖动"
+                                        }
                                     }
                                 },
                             )
@@ -1261,13 +1387,21 @@ fun FullscreenScreen(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Icon(
-                                imageVector = if (isTrackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                                imageVector = when (displayMode) {
+                                    TouchMode.Trackpad -> Icons.Rounded.Mouse
+                                    TouchMode.Direct -> Icons.Rounded.TouchApp
+                                    TouchMode.Peripheral -> Icons.Rounded.DevicesOther
+                                },
                                 contentDescription = null,
                                 tint = Color.White,
                                 modifier = Modifier.size(grow(15f, 18f).dp),
                             )
                             Text(
-                                text = if (isTrackpad) s.fsTrackpad else s.fsDirectTouch,
+                                text = when (displayMode) {
+                                    TouchMode.Trackpad -> s.fsTrackpad
+                                    TouchMode.Direct -> s.fsDirectTouch
+                                    TouchMode.Peripheral -> s.fsPeripheral
+                                },
                                 color = Color.White,
                                 fontSize = grow(12.5f, 13.5f).sp,
                                 fontWeight = FontWeight.Medium,
@@ -1277,7 +1411,7 @@ fun FullscreenScreen(
                         }
                     }
 
-                    if (zoomScale > 1.02f) {
+                    if (zoomScale > baseScale + 0.02f) {
                         Box(
                             modifier = Modifier
                                 .padding(horizontal = 3.dp)
@@ -1288,7 +1422,7 @@ fun FullscreenScreen(
                                 .liquidPress(pressedScale = 0.9f) {
                                     lastCapsuleTouchMs = System.currentTimeMillis()
                                     userAdjustedViewport = true
-                                    zoomScale = 1f
+                                    zoomScale = baseScale
                                     panX = 0f
                                     panY = 0f
                                 }
@@ -1317,18 +1451,6 @@ fun FullscreenScreen(
                             contentDescription = null,
                             tint = if (inputBarOpen) RcInk.onAccent else Color.White,
                             modifier = Modifier.size(grow(17f, 20f).dp),
-                        )
-                    }
-
-                    CapsuleItem(g = capsuleGrow, contentDescription = s.rotateScreen, onClick = {
-                        lastCapsuleTouchMs = System.currentTimeMillis()
-                        onToggleOrientation()
-                    }) {
-                        Icon(
-                            imageVector = Icons.Rounded.ScreenRotation,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(grow(16f, 19f).dp),
                         )
                     }
 
@@ -1430,6 +1552,18 @@ fun FullscreenScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (state.privacyScreen) {
+                                    Text(
+                                        text = s.privacyScreen,
+                                        color = c.green,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(c.green.copy(alpha = 0.18f))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                             if (activeWin != null && activeWin.title.isNotEmpty()) {
                                 Text(
@@ -1454,12 +1588,33 @@ fun FullscreenScreen(
                             )
                         }
 
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onMenuExpandedChange(false)
+                                    onOpenSystemKeyFilterSettings()
+                                }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = s.fsSystemKeyFilter,
+                                color = RcInk.primary,
+                                fontSize = 14.sp,
+                            )
+                        }
+
                         MenuHairline()
                         MonitorManagementSection(
                             monitors = state.monitors,
                             currentIndex = state.currentMonitorIndex,
                             canCreate = state.sessionPhase == SessionPhase.Connected &&
                                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS,
+                            privacyScreen = state.privacyScreen,
+                            pendingPrivacy = state.pendingPrivacy,
+                            canTogglePrivacy = state.sessionPhase == SessionPhase.Connected,
+                            onTogglePrivacyScreen = onTogglePrivacyScreen,
                             onSelectMonitor = { idx ->
                                 onSelectMonitor(idx)
                                 onMenuExpandedChange(false)
@@ -1522,7 +1677,7 @@ fun FullscreenScreen(
         val wheelSidePad = if (isLandscape) 22.dp else 18.dp
         val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
         AnimatedVisibility(
-            visible = zoomScale > 1.05f && !menuExpanded,
+            visible = zoomScale > baseScale + 0.05f && !menuExpanded,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.82f,
                 animationSpec = spring(
@@ -1588,7 +1743,9 @@ fun FullscreenScreen(
         // Hollow Concentric Scroll Wheel (Click-Wheel style) anchored at Bottom-Right in both modes:
         // Tap = 1 scroll step, hold = steady constant-speed continuous scroll (up/down/left/right).
         AnimatedVisibility(
-            visible = !menuExpanded,
+            visible = !menuExpanded &&
+                !externalMouseAvailable &&
+                virtualWheelVisible(currentState.touchMode),
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(
@@ -1608,7 +1765,7 @@ fun FullscreenScreen(
                 onScrollStart = {
                     // In direct touch mode, align the remote cursor with the last tapped pane
                     // so Windows routes wheel events to that exact scrollable region.
-                    if (currentState.touchMode == TouchMode.Direct) {
+                    if (touchGestureMode(currentState.touchMode) == TouchMode.Direct) {
                         currentOnMouseMove(lastTapNormX, lastTapNormY)
                     }
                 },
@@ -2303,16 +2460,19 @@ internal fun mapScreenToStream(
     scale: Float,
     px: Float,
     py: Float,
+    clampToStream: Boolean = true,
 ): Pair<Float, Float>? {
+    if (!offset.x.isFinite() || !offset.y.isFinite() || !scale.isFinite() || scale <= 0f) return null
     val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh) ?: return null
     // Exact mirror of GlVideoSurfaceView.drawFrame() & fragment shader uVideoRect math
     val scaledW = baseW * scale
     val scaledH = baseH * scale
     val left = cw * 0.5f + px - scaledW * 0.5f
     val top = ch * 0.5f + py - scaledH * 0.5f
-    val nx = ((offset.x - left) / scaledW).coerceIn(0f, 1f)
-    val ny = ((offset.y - top) / scaledH).coerceIn(0f, 1f)
-    return nx to ny
+    val nx = (offset.x - left) / scaledW
+    val ny = (offset.y - top) / scaledH
+    if (!clampToStream && (offset.x !in 0f..cw || offset.y !in 0f..ch || nx !in 0f..1f || ny !in 0f..1f)) return null
+    return nx.coerceIn(0f, 1f) to ny.coerceIn(0f, 1f)
 }
 
 internal fun mapStreamToScreen(
@@ -2335,4 +2495,29 @@ internal fun mapStreamToScreen(
         left + nx.coerceIn(0f, 1f) * scaledW,
         top + ny.coerceIn(0f, 1f) * scaledH,
     )
+}
+
+/**
+ * Moves a viewer-owned cursor by a screen-space delta without requiring the
+ * cursor to be visible in the current zoomed/panned viewport. Using
+ * `mapScreenToStream(currentScreen + delta)` failed once the pointer left the
+ * visible region, which looked like the cursor had vanished.
+ */
+internal fun offsetCursorNormByScreenDelta(
+    nx: Float,
+    ny: Float,
+    dx: Float,
+    dy: Float,
+    cw: Float,
+    ch: Float,
+    sw: Int,
+    sh: Int,
+    scale: Float,
+): Pair<Float, Float>? {
+    val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh) ?: return null
+    val safeScale = scale.coerceAtLeast(0.01f)
+    val scaledW = (baseW * safeScale).coerceAtLeast(1f)
+    val scaledH = (baseH * safeScale).coerceAtLeast(1f)
+    return (nx + dx / scaledW).coerceIn(0f, 1f) to
+        (ny + dy / scaledH).coerceIn(0f, 1f)
 }

@@ -35,9 +35,9 @@ use windows::{
 use crate::{log, net};
 
 /// Set by the service to stop its helper (service stopped, console moved).
-pub const HELPER_STOP: &str = r"Global\remote-control-helper-stop";
+pub const HELPER_STOP: &str = r"Global\remote-control-plus-helper-stop";
 /// Set by the service when Windows is shutting down.
-pub const HELPER_SHUTDOWN: &str = r"Global\remote-control-helper-shutdown";
+pub const HELPER_SHUTDOWN: &str = r"Global\remote-control-plus-helper-shutdown";
 
 /// Windows ends the process soon after the handler returns: this long for
 /// the sessions' close frames to go out.
@@ -119,7 +119,7 @@ fn window_thread() -> windows::core::Result<()> {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class,
-            &HSTRING::from("remote-control"),
+            &HSTRING::from(crate::identity::PRODUCT_NAME),
             WS_POPUP,
             0,
             0,

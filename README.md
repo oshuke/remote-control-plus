@@ -1,24 +1,24 @@
 <div align="center">
   <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
-  <h1>Remote Control</h1>
+  <h1>Remote Control Plus</h1>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><img src="https://img.shields.io/github/v/release/Peteroooooooo/remote-control?style=flat-square&color=3b82f6&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>单 exe、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具</strong></p>
   <p>
     基于 Rust &amp; iroh，免账号、原生毛玻璃界面；<br />
-    支持 144 fps / 4:4:4 / SudoVDA 虚拟屏、Android 导播台（触控板 / 直触双模式），以及 <strong>Claude Code / Codex</strong> 跨设备执行命令与传文件。<br />
+    支持 144 fps / 4:4:4 / SudoVDA 虚拟屏与隐私屏、Android 导播台（触控板 / 直触双模式），以及 <strong>Claude Code / Codex</strong> 跨设备执行命令与传文件。<br />
     直连优先，弱网针对丢包做过专门优化；打洞不通时<strong>仅支持自建中转（无免费公共中转）</strong>。
   </p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版（GitHub）</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像（CNB）</strong></a>
+    <a href="https://github.com/oshuke/remote-control-plus/releases"><strong>Plus 发布页</strong></a> ·
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>原版下载</strong></a> ·
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>原版 CNB 镜像</strong></a>
   </p>
   <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>✨ 在线试一试（电脑 &amp; 手机网页交互预览）→</strong></a>
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>原版在线交互预览</strong></a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-dark.png" />
@@ -26,6 +26,25 @@
     <img src="docs/images/lobby-devices.png" width="800" alt="Remote Control 大厅界面" />
   </picture>
 </div>
+
+## 原版与致谢
+
+Remote Control Plus 是基于 Remote Control 的独立衍生版本。感谢 Peteroooooooo 和所有上游贡献者提供远程桌面、P2P 连接、自建中转、虚拟显示与跨设备控制的基础。项目保留上游 Git 历史与 AGPL-3.0 许可证。[原版仓库](https://github.com/Peteroooooooo/remote-control) · [许可证](LICENSE)
+
+感谢 Leonhart999 贡献 iOS / iPadOS 客户端与 SLAM & AutoNav 控制台插件。本仓库同步收录这些上游组件。iOS 目前是测试版，需自行签名安装。[iOS 构建说明](apps/rc-ios/README.md) · [控制台插件](robot_console_plugin/README.md)
+
+## Plus 的改动与新增功能
+
+| 范围 | 改动 |
+| --- | --- |
+| Android 首页与会话 | 加大设备卡片，提供在线设备画面预览、连接按钮和运行应用图标。缩窄退出确认弹窗，加入临时离开和断开自动锁屏选项。 |
+| 实体鼠标与外接键盘 | 全屏采用 Android 原生指针速度，使用 Windows 光标图样。点击、滚动与拖动时按视频画面同步坐标，空闲时显示箭头。识别外设后自动切换输入模式并隐藏触屏圆盘。支持 Windows 键转发与可选的 Android 无障碍按键过滤，效果取决于设备系统。 |
+| 触屏与显示方向 | 长按后移动执行左键拖动，长按不移动执行右键。加入按页面切换屏幕方向的策略。 |
+| Windows 显示与内容缩放 | 增加按主控设备比例创建会话虚拟屏的选项，完善隐私屏与镜像显示间的切换、会话结束时的显示恢复及主机端内容缩放。显示行为取决于 Windows、虚拟显示驱动和实际显示拓扑。 |
+| 指纹辅助解锁（实验） | 可针对设备选择保存 Windows 解锁密码，以 Android Keystore 加密存储。远控识别到 Windows 锁屏后可请求指纹验证，由已授权的会话输入密码。需在目标主机上验证 Winlogon 兼容性。 |
+| 独立应用身份 | Windows 可执行文件使用 `remote-control-plus.exe`，Android 包名使用 `com.rc.android.plus`，与原版应用分开安装和保存配置。 |
+
+从源码构建时，Windows 使用 `cargo build --release --locked -p remote-control --bin remote-control-plus`。Android 先使用 Rust 与 Android NDK 构建 JNI 库，再用 Gradle 打包，具体命令与工具版本见构建工作流。[Windows 和 Android 构建流程](.github/workflows/release.yml)
 
 > [!IMPORTANT]
 > **更新须知**：大版本迭代**不保证向后兼容**。升级时请将**所有电脑端、Android 端及自建中转（`rc-relay`）同时更新到最新版本**，新旧混用可能导致连不上或中途断连。
@@ -36,7 +55,7 @@
 
 - **原生 AI Agent 与 CLI**：一键装 Skill，Claude Code / Codex 直接用 `devices` / `shell` / `exec` / `cp` 控其它 Windows，复用大厅连接与权限。
 - **高刷桌面与虚拟屏**：GPU 硬编解码、最高 144 fps、HEVC 4:4:4 文字清晰（Windows 端）、24-bit 无损音频；内置 SudoVDA 虚拟屏驱动（按需一键安装）、多屏单窗口拉取、剪贴板文件/文件夹同步与锁屏 / UAC 控制。
-- **Android 导播台（约 7.2 MB）**：Liquid Glass 导播台 + macOS 风格 Dock + 多屏切换；支持**触控板 / 直触双模式**、双指滚屏、手写笔与 3 分钟后台保活，见 [Android 指南](docs/guides/android.md)。
+- **Android 导播台（约 7.5 MB）**：Liquid Glass 导播台 + macOS 风格 Dock + 多屏切换；支持磁吸 / USB / 蓝牙键鼠、Win 键与快捷键透传、触屏与触控板双指滚屏、手写笔和按设备比例创建的隐私虚拟屏，见 [Android 指南](docs/guides/android.md)。
 - **原生毛玻璃，单文件即用**：Windows 11 原生 Acrylic / Mica 深浅主题 + 二维码分享卡；单 `.exe` 约 23 MB，免账号、不弹更新打扰。
 - **弱网抗丢包与自建多中转容灾**：基于 QUIC，结合带码率保底的拥塞控制与 FEC / 重传，移动热点和跨境丢包下更稳；自建 `rc-relay` 支持 UDP 快速通道与多中转故障秒切。
 - **端到端加密与一键排障**：全程 QUIC TLS + 本地 Ed25519 密钥；内置 `网络诊断` / `doctor` 一键排查 IPv6、NAT 与防火墙。
@@ -49,7 +68,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **AI Agent / CLI** | **原生 `devices`/`shell`/`exec`/`cp` + Skill** | 无 | 无 | 无 | 无 |
 | **画质与音频** | 144 fps · 4:4:4 · 24-bit 无损 | 最高 120 fps · 4:4:4 | **120+ fps · 4:4:4 · 真 HDR** | 最高 4K 144 fps（需会员） | 免费版限画质 / 帧率 |
-| **虚拟屏与多屏** | 内置 SudoVDA（按需安装）+ 单窗拉取 | 支持（IDD） | 支持（Apollo 内置 SudoVDA / 原版需另配） | 支持（需会员） | 仅付费版 |
+| **虚拟屏与多屏** | 内置 SudoVDA（按需安装）+ 隐私屏 + 单窗拉取 | 支持（IDD） | 支持（Apollo 内置 SudoVDA / 原版需另配） | 支持（需会员） | 仅付费版 |
 | **手机操控** | 导播台 + Dock + **触控板 / 直触双模式** | 传统全屏 | 传统全屏 | 传统全屏 + 游戏键位 | 传统全屏 |
 | **手柄支持** | 不支持 | 不支持 | **原生多手柄直通** | **原生手柄 / 虚拟按键** | 仅付费版 |
 | **账号与开源** | 免账号 · 开源 | 免账号 · 开源 | 免账号 · 开源 | 需手机号登录 · 闭源 | 需注册 · 闭源 / 免费版有限制 |
@@ -64,7 +83,7 @@
 - **平台覆盖窄**：桌面端目前只有 **Windows 10/11（x86_64）**，不支持 macOS、Linux 桌面端、Windows ARM64 与网页端（Linux 仅提供中转服务端）；移动端只有 **Android 10+（arm64）且只能控制电脑、不能被控**，无 iOS / iPadOS 版。
 - **没有免费公共中转**：公共节点只交换打洞地址，不转发画面与键鼠；双端对称 NAT 或全封 UDP 导致直连失败时，**必须自己部署 `rc-relay`**。
 - **游戏与外设生态弱**：不支持游戏手柄、真 HDR 透传（Host 开 HDR 时会转成 SDR 推流）、AV1 编码与 USB / 打印机重定向；HEVC 4:4:4 目前仅限 Windows 互控且硬件支持时可用。
-- **单向声音与单窗口视图**：只支持被控端声音传到主控端，不支持麦克风回传；同时只允许一台设备控制，单次只在一个窗口里看一块屏幕（不支持多屏分窗平铺），也不支持隐私屏黑屏与 Wake-on-LAN。
+- **单向声音与单窗口视图**：只支持被控端声音传到主控端，不支持麦克风回传；同时只允许一台设备控制，单次只允许一台设备控制一块屏幕（不支持多屏分窗平铺），也不支持 Wake-on-LAN。
 
 ---
 
@@ -89,18 +108,19 @@
 
 ### 1. 远程桌面与虚拟屏
 
-从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe`，两台电脑直接运行：
+下载 `remote-control-plus.exe`（便携版，免安装）。它使用独立的应用身份、设备数据目录、后台服务和防火墙规则，可与原版同时安装、同时运行：
 
 - **局域网**：在「临时设备」点 **「控制」**，对方允许即连。
 - **跨网络**：对方点 **「复制本机连接码」**（或点右侧二维码按钮亮码 / 复制分享图），主控端直接 `Ctrl+V` 粘贴。连接码 1 小时内单次有效。
 - **常用设备**：点 **「记住」** 互加为「信任设备」；在 `···` 菜单设为 **「我的设备」** 后双击免确认直连。
 - **虚拟屏与拉窗**：无屏主机在「设置 → 虚拟屏」或工具栏显示器菜单装驱动并新建虚拟屏；多屏下可在显示器菜单把其它屏幕的窗口一键拉到当前屏。
+- **隐私屏（防偷看）**：在电脑端工具栏或手机端菜单的 **「显示器」** 里一键开关（需先装好 SudoVDA 虚拟屏驱动）。开启后对方屏幕会直接黑屏、本地键鼠暂时失效，只有你自己能看能操作，关掉后画面和桌面图标位置都会原样恢复；要是中途意外断网，12 秒内没重连就会先锁屏再亮回显示器，不用担心桌面被旁人看见，哪怕程序崩了或直接重启，也能自动恢复正常显示。
 
 ### 2. 手机 / 平板控制电脑
 
-下载最新 `remote-control.apk`（约 7.2 MB，Android 10+，arm64）。同局域网电脑自动出现；跨网络点右上角 **+** 粘贴连接码，或**扫码 / 相册选图识码**（长按 **+** 直接扫码）。
+安装 `remote-control-plus.apk`（Android 10+，arm64）。它使用独立包名和 Android 签名，与原版可同时安装。同局域网电脑自动出现；跨网络点右上角 **+** 粘贴连接码，或**扫码 / 相册选图识码**（长按 **+** 直接扫码）。
 
-- 连上先进入**电脑导播台**（实时预览 + 多屏切换 + 运行窗口卡片 + 底部应用 Dock）：单击切前台，再点进全屏；全屏支持**触控板 / 直触双模式**、双指滚屏与手写笔，详细手势见 [Android 使用指南](docs/guides/android.md)。
+- 连上先进入**电脑导播台**（实时预览 + 多屏切换 + 运行窗口卡片 + 底部应用 Dock）：单击切前台，再点进全屏；全屏支持**触控板 / 直触 / 外设三模式**、双指滚屏与手写笔，接入磁吸键盘、蓝牙键鼠或 USB 鼠标时自动进入外设模式，详细手势见 [Android 使用指南](docs/guides/android.md)。
 
 <p align="center">
   <img src="docs/images/android-hub.png" width="760" alt="Android 电脑导播台" />
@@ -108,13 +128,13 @@
 
 ### 3. 后台服务
 
-在 **「设置 → 后台服务 → 安装」** 启用（需管理员）：支持开机自启、关窗后台常驻、锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。
+在 **「设置 → 后台服务 → 安装」** 启用（需管理员）：支持开机自启、关窗后台常驻、锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效）。Plus 配置优先保存在 `%APPDATA%\remote-control-plus`；该目录不可写时会自动回退到 `%LOCALAPPDATA%`、用户目录或 exe 同目录，也可用 `RC_DATA_DIR` 显式指定。
 
 ### 4. AI Agent 与 CLI
 
 主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 即可自动调用 CLI 跨设备干活（「我的设备」免确认，已装后台服务时以管理员权限运行）。
 
-程序默认不加入 PATH，命令行需写 exe 完整路径（PowerShell 带空格写成 `& "D:\路径\remote-control.exe" devices`）：
+程序默认不加入 PATH，命令行需写 exe 完整路径（PowerShell 带空格写成 `& "D:\路径\remote-control-plus.exe" devices`）：
 
 ```powershell
 remote-control devices                          # 查看在线设备
@@ -168,6 +188,7 @@ volumes:
 
 ```powershell
 remote-control set relay rcr1… public off host-only on   # 加入自建中转、关公网辅助、只被控
+remote-control set allow <主控设备ID或连接码>              # 授权主控机免确认连接（可重复多次添加多台运维机）
 remote-control set relay rcr1A… relay rcr1B…             # 多中转自动择优
 remote-control install-service                           # 安装后台服务（需管理员）
 ```
@@ -175,22 +196,31 @@ remote-control install-service                           # 安装后台服务（
 <details>
 <summary>查看全部 <code>set</code> 参数与批量部署 <code>.bat</code> 模板</summary>
 
-| 设置 | 值 | 对应界面 |
+| 设置 | 值 | 对应界面 / 说明 |
 |---|---|---|
 | `relay` | 中转码 `rcr1…` | 自建中转 |
+| `allow` | 主控设备 ID（64 位十六进制）或 `rc1…` 连接码 | 授权为「我的电脑」免确认连接，可重复多次添加多台运维机，热生效无需重启服务 |
+| `revoke` | 主控设备 ID 或 `rc1…` 连接码 | 撤销该主控机授权并断开其连接 |
 | `public` / `lan` | `on` / `off` | 公网辅助连接 / 局域网发现 |
 | `name` | 名称（`""` 用计算机名） | 设备名称 |
 | `language` | `auto` / `zh` / `en` | 语言 |
 | `boot` / `lock` / `awake` | `on` / `off` | 开机自启 / 锁屏控制 / 接通电源不睡眠（需后台服务） |
 | `host-only` | `on` / `off` | 只被控（仅命令行可开关，隐藏主控入口） |
 
-把 `部署.bat` 和 `remote-control.exe` 放同一文件夹（需要后台服务时右键「以管理员身份运行」）：
+把 `部署.bat` 和 `remote-control-plus.exe` 放同一文件夹（需要后台服务时右键「以管理员身份运行」）：
 
 ```bat
 @echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on
-"%~dp0remote-control.exe" install-service
+"%~dp0remote-control-plus.exe" set relay rcr1… public off host-only on
+"%~dp0remote-control-plus.exe" install-service
 pause
+```
+
+后续新增第二台运维机或移除离职运维机时，无需重装，直接在被控机（或经远程终端）运行即可热生效：
+
+```powershell
+remote-control set allow <新运维机ID或rc1连接码>
+remote-control set revoke <旧运维机ID>
 ```
 
 </details>

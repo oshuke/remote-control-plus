@@ -2387,9 +2387,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libloading"
@@ -2718,8 +2718,6 @@ dependencies = [
 [[package]]
 name = "netdev"
 version = "0.46.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3c52c2584961c68f5a6e3356797344061f818c93b8acc9cd6d7e284795e563e"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -2820,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "netshape"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2830,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "nettest"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3915,7 +3913,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-android"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -3939,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ident"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "blake3",
  "bs58",
@@ -3947,8 +3945,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-ios"
+version = "1.0.3"
+dependencies = [
+ "anyhow",
+ "libc",
+ "rc-android",
+ "serde_json",
+]
+
+[[package]]
 name = "rc-proto"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3962,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "rc-relay"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3993,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "rc-stream"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "reed-solomon-simd",
 ]
@@ -4115,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "remote-control"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "bytes",

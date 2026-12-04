@@ -29,8 +29,8 @@ use crate::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const FIREWALL_ALLOW_RULE: &str = "remote-control-allow";
-const CLASH_DIRECT_RULE: &str = "PROCESS-NAME,remote-control.exe,DIRECT";
+const FIREWALL_ALLOW_RULE: &str = "remote-control-plus-allow";
+const CLASH_DIRECT_RULE: &str = "PROCESS-NAME,remote-control-plus.exe,DIRECT";
 const CAPTIVE_PORTAL_URL: &str = "http://captive.apple.com/hotspot-detect.html";
 
 #[derive(Clone, Debug)]
@@ -134,7 +134,8 @@ impl DoctorReport {
             Level::Info => "[INFO]",
         };
         out.push_str(&format!(
-            "Remote Control {} — {} ({} ms)\n",
+            "{} {} — {} ({} ms)\n",
+            crate::identity::PRODUCT_NAME,
             crate::update::APP_VERSION,
             tr("网络诊断报告", "Network Diagnostics"),
             self.elapsed_ms
@@ -1815,14 +1816,16 @@ fn build_report(
         };
         let guidance = if fake_ip.is_some() {
             tr(
-                "中转域名已命中 Fake-IP，会导致 UDP 穿透与中转流量强制走代理。请在代理软件中为 remote-control.exe 添加直连规则，并将 *.relay.n0.iroh.link（及自建中转域名）加入 fake-ip-filter。",
-                "Relay domains resolved to Fake-IP, forcing P2P/relay traffic through the proxy. Exclude remote-control.exe and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
+                "中转域名已命中 Fake-IP，会导致 UDP 穿透与中转流量强制走代理。请在代理软件中为 {} 添加直连规则，并将 *.relay.n0.iroh.link（及自建中转域名）加入 fake-ip-filter。",
+                "Relay domains resolved to Fake-IP, forcing P2P/relay traffic through the proxy. Exclude {} and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
             )
+            .replace("{}", crate::identity::EXECUTABLE_NAME)
         } else {
             tr(
-                "本程序默认绕过系统代理，但 TUN / VPN 网卡可能接管 UDP 穿透与中转流量。请在代理软件中将 remote-control.exe 设为直连（Clash/Mihomo 可点击下方复制规则；v2rayN 请在「设置 → 路由设置」添加进程直连）。若你已配好进程直连且下方直连/中转结果正常，可忽略此提示。",
-                "Remote Control ignores system HTTP proxies, but TUN/VPN adapters may hijack UDP hole-punching and relay traffic. Exclude remote-control.exe in your proxy app. If you already configured process bypass and the results below look good, you can ignore this.",
+                "本程序默认绕过系统代理，但 TUN / VPN 网卡可能接管 UDP 穿透与中转流量。请在代理软件中将 {} 设为直连（Clash/Mihomo 可点击下方复制规则；v2rayN 请在「设置 → 路由设置」添加进程直连）。若你已配好进程直连且下方直连/中转结果正常，可忽略此提示。",
+                "Remote Control ignores system HTTP proxies, but TUN/VPN adapters may hijack UDP hole-punching and relay traffic. Exclude {} in your proxy app. If you already configured process bypass and the results below look good, you can ignore this.",
             )
+            .replace("{}", crate::identity::EXECUTABLE_NAME)
         };
         items.push(CheckItem {
             id: "proxy",
@@ -1870,8 +1873,9 @@ fn build_report(
             .into(),
             detail: tr(
                 "检测到 Windows 系统代理已开启，本软件默认直连不走系统代理，无需关闭",
-                "Windows system proxy is active; Remote Control bypasses it automatically",
+                "Windows system proxy is active; {} bypasses it automatically",
             )
+            .replace("{}", crate::identity::PRODUCT_NAME)
             .into(),
             guidance: String::new(),
             actions: Vec::new(),
@@ -2226,9 +2230,10 @@ fn build_report(
                     format!("出网 IPv6 经过虚拟网卡 {tun_name}（{src}），非本机公网地址")
                 },
                 guidance: tr(
-                    "本机代理软件开启了 TUN IPv6 接管，会导致 IPv6 直连握手失败，程序已自动回退到 IPv4。如需恢复 IPv6 直连，可在代理软件中关闭 TUN 的 IPv6，或为 remote-control.exe 配置直连规则。",
-                    "Your proxy TUN adapter hijacks IPv6 routing, which breaks direct IPv6 handshakes, so IPv6 was disabled automatically. Disable IPv6 in TUN settings or exclude remote-control.exe to restore IPv6 direct.",
+                    "本机代理软件开启了 TUN IPv6 接管，会导致 IPv6 直连握手失败，程序已自动回退到 IPv4。如需恢复 IPv6 直连，可在代理软件中关闭 TUN 的 IPv6，或为 {} 配置直连规则。",
+                    "Your proxy TUN adapter hijacks IPv6 routing, which breaks direct IPv6 handshakes, so IPv6 was disabled automatically. Disable IPv6 in TUN settings or exclude {} to restore IPv6 direct.",
                 )
+                .replace("{}", crate::identity::EXECUTABLE_NAME)
                 .into(),
                 actions: vec![FixAction::CopyText {
                     label_zh: "复制 Clash 直连规则",

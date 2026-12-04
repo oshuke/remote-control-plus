@@ -31,7 +31,7 @@ use crate::{
     gpu::Gpu,
     log,
     proto::{MonitorDesc, Msg, VDISP_KIND_NONE},
-    vdisplay::{DisplayKind, VirtualDisplayManager},
+    vdisplay::{DisplayKind, VirtualDisplayInfo, VirtualDisplayManager},
 };
 
 /// How often the capture loop looks for added, removed or changed displays.
@@ -110,6 +110,7 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut i = 0;
         while let Ok(adapter) = factory.EnumAdapters1(i) {
+            let adapter_luid = adapter.GetDesc1()?.AdapterLuid;
             let mut j = 0;
             while let Ok(output) = adapter.EnumOutputs(j) {
                 let d = output.GetDesc()?;
@@ -120,12 +121,28 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
                     .position(|&c| c == 0)
                     .unwrap_or(d.DeviceName.len());
                 let name = String::from_utf16_lossy(&d.DeviceName[..len]);
-                if d.AttachedToDesktop.as_bool() && !found.iter().any(|f: &Found| f.desc.name == name)
-                {
-                    let queried_hz = query_refresh_hz(&name);
-                    let vd = vlist
+                let vd = vlist
+                    .iter()
+                    .find(|v| {
+                        v.adapter_luid.LowPart == adapter_luid.LowPart
+                            && v.adapter_luid.HighPart == adapter_luid.HighPart
+                            && v.device_name.eq_ignore_ascii_case(&name)
+                    });
+                // In a Windows clone group the physical and virtual outputs can
+                // share one GDI device name. Deduplicating by name alone drops the
+                // virtual output, so the viewer falls back to the physical source
+                // at the wrong resolution. Keep one entry per output kind and use
+                // the virtual display's stable UUID as its identity.
+                let duplicate = match vd {
+                    Some(v) => found
                         .iter()
-                        .find(|v| v.device_name.eq_ignore_ascii_case(&name));
+                        .any(|f: &Found| f.desc.is_virtual && f.desc.id == v.id),
+                    None => found
+                        .iter()
+                        .any(|f: &Found| !f.desc.is_virtual && f.desc.name == name),
+                };
+                if d.AttachedToDesktop.as_bool() && !duplicate {
+                    let queried_hz = query_refresh_hz(&name);
                     let desc = if let Some(vd) = vd {
                         MonitorDesc {
                             name,
@@ -410,6 +427,23 @@ pub fn refresh_hz(sel: &Selection) -> u32 {
     };
     let Some(name) = name else { return 60 };
     query_refresh_hz(&name) as u32
+}
+
+/// GDI device name of the display the viewer is currently streaming.
+pub fn current_name(sel: &Selection) -> Option<String> {
+    let s = sel.0.lock().unwrap();
+    s.list.get(s.current).map(|m| m.name.clone())
+}
+
+/// The managed virtual display the viewer is currently streaming, if any.
+pub fn current_virtual(sel: &Selection) -> Option<VirtualDisplayInfo> {
+    let s = sel.0.lock().unwrap();
+    let current_id = s.list.get(s.current)?.id.as_str();
+    s.vdisp
+        .as_ref()?
+        .list()
+        .into_iter()
+        .find(|display| display.id == current_id)
 }
 
 /// The viewer asked for display `index` (0-based) of the list it was sent.

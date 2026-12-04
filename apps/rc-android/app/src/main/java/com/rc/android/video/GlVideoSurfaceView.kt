@@ -16,6 +16,7 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.KeyEvent
 import android.view.TextureView
 import com.rc.android.ui.HubStageFit
 import java.nio.ByteBuffer
@@ -1525,6 +1526,8 @@ class GlVideoSurfaceView(
     onDecoderSurfaceDestroyed: (Surface) -> Unit,
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
+    var externalKeyEventHandler: ((KeyEvent) -> Boolean)? = null
+
     private val renderer = GlVideoRenderer(
         transparentMode = false,
         onDecoderSurfaceReady = onDecoderSurfaceReady,
@@ -1533,6 +1536,16 @@ class GlVideoSurfaceView(
 
     init {
         holder.addCallback(this)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (externalKeyEventHandler?.invoke(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        if (externalKeyEventHandler?.invoke(event) == true) return true
+        return super.onKeyPreIme(keyCode, event)
     }
 
     fun updateRenderParams(

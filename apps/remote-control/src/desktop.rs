@@ -268,16 +268,23 @@ pub fn allow_rdp_pipe_session(
     }
 }
 
-/// Without the service, why the screen cannot be captured now: a UAC
-/// prompt (consent.exe is running) or the lock screen (or another secure
-/// screen), both on the Winlogon desktop, which only SYSTEM may capture.
-/// `HINT_NONE` when the user's desktop is shown or the service follows it.
+/// Why the input desktop is not the user's desktop: a UAC prompt
+/// (consent.exe is running) or the lock screen (or another secure screen).
+/// `HINT_NONE` only when the user's own desktop is shown.
+///
+/// This is reported even when the service can capture Winlogon: the viewer
+/// needs the lock signal to offer fingerprint auto-unlock, and a capturable
+/// lock screen is still a lock screen.
 pub fn secure_screen_hint() -> u8 {
+    secure_screen_hint_from(user_desktop_shown(), process_running("consent.exe"))
+}
+
+fn secure_screen_hint_from(user_desktop_shown: bool, uac_running: bool) -> u8 {
     use crate::proto::{HINT_LOCKED, HINT_NONE, HINT_UAC};
-    if enabled() || user_desktop_shown() {
+    if user_desktop_shown {
         return HINT_NONE;
     }
-    if process_running("consent.exe") { HINT_UAC } else { HINT_LOCKED }
+    if uac_running { HINT_UAC } else { HINT_LOCKED }
 }
 
 /// Whether a process with this exe name (any case) runs.
@@ -351,5 +358,15 @@ mod tests {
         assert!(allow_rdp_pipe_session(2, 4, true, true, Some("alice"), Some("admin")));
         // Non-RDP disconnected/other session -> rejected for non-admin.
         assert!(!allow_rdp_pipe_session(2, 4, false, false, None, Some("alice")));
+    }
+
+    #[test]
+    fn secure_screen_hint_reports_lock_even_when_capture_is_possible() {
+        use crate::proto::{HINT_LOCKED, HINT_NONE, HINT_UAC};
+        assert_eq!(super::secure_screen_hint_from(true, false), HINT_NONE);
+        assert_eq!(super::secure_screen_hint_from(false, true), HINT_UAC);
+        // The service helper can capture Winlogon, but the viewer still needs
+        // this signal to offer fingerprint auto-unlock.
+        assert_eq!(super::secure_screen_hint_from(false, false), HINT_LOCKED);
     }
 }
