@@ -24,7 +24,7 @@ function buildManifest() {
   requireEnv('GITHUB_REPO', githubRepo);
   requireEnv('UPDATE_SIGNING_KEY', signingKeyHex);
 
-  const version = tag.replace(/^v/, '');
+  const version = tag.replace(/^(?:plus-)?v/, '');
   const buf = fs.readFileSync(exePath);
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 

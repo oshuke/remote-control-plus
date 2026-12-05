@@ -53,17 +53,22 @@ jobs:
             exit 0
           fi
 
+          plus_tag="plus-${tag}"
+          if git ls-remote --exit-code origin "refs/tags/${plus_tag}" > "$RUNNER_TEMP/existing-plus-tag.txt" 2>/dev/null; then
+            echo "Plus tag ${plus_tag} already exists; skipping publish." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "Release Remote Control Plus ${tag#v}" HEAD
-          git push origin "$tag"
+          git tag -a "$plus_tag" -m "Release Remote Control Plus ${tag#v}" HEAD
+          git push origin "$plus_tag"
 
           gh workflow run release.yml \
             --repo "$GITHUB_REPOSITORY" \
-            --ref "$tag" \
-            -f tag="$tag"
+            --ref "$plus_tag"
 
           {
-            echo "Created Plus tag \`${tag}\`."
+            echo "Created Plus tag \`${plus_tag}\` for upstream \`${tag}\`."
             echo "Started \`release.yml\` for the Windows and Android build/upload."
           } >> "$GITHUB_STEP_SUMMARY"
