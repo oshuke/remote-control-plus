@@ -1,0 +1,115 @@
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Optional upstream tag, for example v1.0.6"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  UPSTREAM_REPO: Peteroooooooo/remote-control
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Plus
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve upstream release
+        id: upstream
+        env:
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${REQUESTED_TAG:-$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unsupported upstream release tag: $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Upstream release: $tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge upstream release into a sync branch
+        id: merge
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream \
+            "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+
+          if git merge-base --is-ancestor "refs/tags/${UPSTREAM_TAG}" main; then
+            echo "already-integrated=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream ${UPSTREAM_TAG} is already integrated into main." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="automation/upstream-${UPSTREAM_TAG}"
+          git switch -C "$branch" main
+          if ! git merge --no-ff --no-edit "refs/tags/${UPSTREAM_TAG}"; then
+            echo "::error::Upstream ${UPSTREAM_TAG} has merge conflicts."
+            echo 'Conflicting files:' >> "$GITHUB_STEP_SUMMARY"
+            git diff --name-only --diff-filter=U | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
+            git merge --abort
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git push --force-with-lease origin "$branch"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "already-integrated=false" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update sync pull request
+        if: steps.merge.outputs.already-integrated != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          SYNC_BRANCH: ${{ steps.merge.outputs.branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          existing="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --head "$SYNC_BRANCH" \
+            --base main \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')"
+
+          title="Sync upstream ${UPSTREAM_TAG}"
+          body=$(cat <<EOF
+          This PR merges upstream release \`${UPSTREAM_TAG}\` into Plus \`main\`.
+
+          The merge was produced by \`.github/workflows/upstream-sync.yml\`.
+          After this PR is merged, \`upstream-publish.yml\` will create the matching Plus tag and start the release build.
+          EOF
+          )
+
+          if [[ -n "$existing" ]]; then
+            gh pr edit "$existing" --title "$title" --body "$body"
+            echo "Updated PR #$existing." >> "$GITHUB_STEP_SUMMARY"
+          else
+            number="$(gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$SYNC_BRANCH" \
+              --title "$title" \
+              --body "$body")"
+            echo "Created $number." >> "$GITHUB_STEP_SUMMARY"
+          fi

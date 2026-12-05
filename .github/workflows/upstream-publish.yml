@@ -1,0 +1,69 @@
+name: Publish integrated upstream release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream tag already integrated into main"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  UPSTREAM_REPO: Peteroooooooo/remote-control
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Plus
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create Plus release tag and start release workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${REQUESTED_TAG:-$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unsupported upstream release tag: $tag"
+            exit 1
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream \
+            "refs/tags/${tag}:refs/tags/${tag}"
+          if ! git merge-base --is-ancestor "refs/tags/${tag}" HEAD; then
+            echo "Upstream ${tag} is not integrated into main; skipping publish." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if git ls-remote --exit-code origin "refs/tags/${tag}" > "$RUNNER_TEMP/existing-tag.txt" 2>/dev/null; then
+            echo "Plus tag ${tag} already exists; skipping publish." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "Release Remote Control Plus ${tag#v}" HEAD
+          git push origin "$tag"
+
+          gh workflow run release.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$tag" \
+            -f tag="$tag"
+
+          {
+            echo "Created Plus tag \`${tag}\`."
+            echo "Started \`release.yml\` for the Windows and Android build/upload."
+          } >> "$GITHUB_STEP_SUMMARY"
