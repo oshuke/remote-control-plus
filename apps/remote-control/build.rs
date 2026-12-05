@@ -3,7 +3,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RC_BUILD_VERSION");
     let version = std::env::var("RC_BUILD_VERSION")
         .ok()
-        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .map(|s| s.trim().trim_start_matches("plus-").trim_start_matches('v').to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     println!("cargo:rustc-env=RC_APP_VERSION={version}");

@@ -66,7 +66,7 @@ jobs:
 
           gh workflow run release.yml \
             --repo "$GITHUB_REPOSITORY" \
-            --ref "$plus_tag" \
+            --ref main \
             -f tag="${tag#v}" \
             -f release_tag="$plus_tag"
 

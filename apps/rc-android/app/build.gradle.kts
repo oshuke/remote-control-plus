@@ -30,6 +30,7 @@ val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
 
 val appVersionName = System.getenv("RC_BUILD_VERSION")
     ?.trim()
+    ?.removePrefix("plus-")
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
     ?: "1.0.5"
