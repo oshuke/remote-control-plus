@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional version override; defaults to the selected ref"
+        description: "Application version, for example 1.0.6"
+        required: false
+        type: string
+      release_tag:
+        description: "Release tag, for example plus-v1.0.6"
         required: false
         type: string
 
@@ -19,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -64,7 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
 
       - uses: actions/setup-java@v4
         with:
@@ -125,7 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -139,7 +143,7 @@ jobs:
 
       - name: Generate and sign latest-plus.json
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
           EXE_PATH: dist/remote-control-plus.exe
           APK_PATH: dist/remote-control-plus.apk
           OUT_MANIFEST: dist/latest-plus.json
@@ -151,7 +155,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           target_commitish: ${{ github.sha }}
           files: |
             dist/remote-control-plus.exe
@@ -161,7 +165,7 @@ jobs:
 
       - name: Sync release to CNB
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
           EXE_PATH: dist/remote-control-plus.exe
           APK_PATH: dist/remote-control-plus.apk
           OUT_MANIFEST: dist/latest-plus.json
