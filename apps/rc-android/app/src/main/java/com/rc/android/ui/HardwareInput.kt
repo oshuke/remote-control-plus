@@ -33,9 +33,11 @@ internal fun isHardwareMouseSource(source: Int): Boolean =
     (source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
         (source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE
 
+internal fun isHardwareTouchpadSource(source: Int): Boolean =
+    (source and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+
 internal fun isExternalPointerSource(source: Int): Boolean =
-    isHardwareMouseSource(source) ||
-        (source and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+    isHardwareMouseSource(source) || isHardwareTouchpadSource(source)
 
 /**
  * External mice and touchpads commonly report `AXIS_RELATIVE_X/Y` in addition
@@ -81,8 +83,7 @@ internal fun isPeripheralInputDevice(
     hasAlphabeticKeys: Boolean = true,
 ): Boolean {
     if (isVirtual || deviceId < 0) return false
-    val pointer = isHardwareMouseSource(sources) ||
-        (sources and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+    val pointer = isExternalPointerSource(sources)
     val keyboard = (sources and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
     if (!pointer && !keyboard) return false
     // Keyboard-only devices must expose a real letter key layout; a tablet's
@@ -96,32 +97,20 @@ internal fun isPeripheralInputDevice(
     return NON_PERIPHERAL_DEVICE_HINTS.none { normalized.contains(it) }
 }
 
-/** Touch controls cycle between Direct and Trackpad; Peripheral is automatic. */
+internal fun isPeripheralKeyboard(
+    name: String?,
+    sources: Int,
+    isVirtual: Boolean,
+    deviceId: Int,
+    hasAlphabeticKeys: Boolean,
+): Boolean = hasAlphabeticKeys &&
+    (sources and InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD &&
+    isPeripheralInputDevice(name, sources, isVirtual, deviceId, hasAlphabeticKeys)
+
 internal fun nextTouchMode(mode: TouchMode): TouchMode = when (mode) {
     TouchMode.Direct -> TouchMode.Trackpad
     TouchMode.Trackpad -> TouchMode.Direct
-    // Peripheral is an automatic capability, not a user-selectable mode. When
-    // it is active, the capsule shows Direct; the next tap therefore moves to
-    // Trackpad just like it would from Direct.
-    TouchMode.Peripheral -> TouchMode.Trackpad
 }
-
-/**
- * Touch-screen gestures keep the familiar Direct-touch behavior in Peripheral
- * mode; the external mouse/keyboard is what makes the mode different.
- */
-internal fun touchGestureMode(mode: TouchMode): TouchMode =
-    if (mode == TouchMode.Peripheral) TouchMode.Direct else mode
-
-/** Touchscreen scrolling remains available when external mouse/keyboard input is attached. */
-internal fun virtualWheelVisible(mode: TouchMode): Boolean = true
-
-/**
- * In Peripheral mode Android must stop drawing its own mouse arrow: the remote
- * Windows cursor (host cursor shape/position) is the only pointer the user
- * should see, exactly like sitting at the PC.
- */
-internal fun systemPointerVisible(mode: TouchMode): Boolean = mode != TouchMode.Peripheral
 
 private const val LINUX_SCAN_META_LEFT = 125
 private const val LINUX_SCAN_META_RIGHT = 126
@@ -157,9 +146,6 @@ internal fun isWindowsShellKey(
     externalKeyboard: Boolean = false,
 ): Boolean =
     windowsShellKeyScan(keyCode, scanCode, externalKeyboard) != 0
-
-internal fun shouldFollowHostCursor(mode: TouchMode): Boolean =
-    mode == TouchMode.Peripheral
 
 /**
  * Converts a precision-touchpad's multi-touch stream into laptop-style input:
@@ -230,7 +216,7 @@ internal class HardwareTouchpadTracker(
                 wheelAccX = 0f
                 wheelAccY = 0f
             }
-            MotionEvent.ACTION_POINTER_DOWN -> {
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
                 maxPointers = maxOf(maxPointers, pointerCount)
                 lastX = x
                 lastY = y

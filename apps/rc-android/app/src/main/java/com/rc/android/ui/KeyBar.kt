@@ -230,20 +230,22 @@ internal fun RemoteKeyBar(
                 if (pcKeyboardOpen) {
                     Spacer(Modifier.weight(1f))
                 }
-                Box(
-                    modifier = Modifier
-                        .width(0.5.dp)
-                        .height(barH * 0.56f)
-                        .background(Color(0x2EFFFFFF)),
-                )
-                IconCap(Icons.Rounded.Keyboard, "Phone keyboard", barH, phoneKeyboardOn, onTogglePhoneKeyboard)
-                IconCap(
-                    if (pcKeyboardOpen) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                    "PC keyboard",
-                    barH,
-                    pcKeyboardOpen,
-                    onTogglePcKeyboard,
-                )
+                if (!hasHardwareKeyboard) {
+                    Box(
+                        modifier = Modifier
+                            .width(0.5.dp)
+                            .height(barH * 0.56f)
+                            .background(Color(0x2EFFFFFF)),
+                    )
+                    IconCap(Icons.Rounded.Keyboard, "Phone keyboard", barH, phoneKeyboardOn, onTogglePhoneKeyboard)
+                    IconCap(
+                        if (pcKeyboardOpen) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        "PC keyboard",
+                        barH,
+                        pcKeyboardOpen,
+                        onTogglePcKeyboard,
+                    )
+                }
             }
             AnimatedVisibility(
                 visible = !pcKeyboardOpen,

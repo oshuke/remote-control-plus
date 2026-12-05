@@ -104,6 +104,8 @@ const WM_APP_RELEASE: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 /// Posted by `toggle_fullscreen()` when called off the UI thread.
 const WM_APP_FULLSCREEN: u32 = WM_APP + 3;
+const WM_APP_TEMPORARILY_LEAVE: u32 = WM_APP + 4;
+const WM_APP_RESUME_SESSION: u32 = WM_APP + 5;
 /// Maximum cached cursor images kept on the viewer (LRU).
 const MAX_CURSORS: usize = 512;
 
@@ -741,6 +743,30 @@ pub fn disconnect() {
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
     close();
+}
+
+pub(crate) static TEMPORARILY_AWAY: AtomicBool = AtomicBool::new(false);
+
+pub fn temporarily_leave() {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd()), WM_APP_TEMPORARILY_LEAVE, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn restore_for_process(pid: u32) {
+    unsafe {
+        let mut previous = None;
+        while let Ok(hwnd) = FindWindowExW(None, previous, w!("remote-control-session"), None) {
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner == pid {
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(hwnd), WM_APP_RESUME_SESSION, WPARAM(0), LPARAM(0));
+                break;
+            }
+            previous = Some(hwnd);
+        }
+    }
 }
 
 /// Where the window was before it filled its display.
@@ -1573,9 +1599,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         },
         WM_APP_RELEASE => release(),
         WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
+        WM_APP_TEMPORARILY_LEAVE => {
+            send(Msg::ReleaseAll);
+            ROUTER.with_borrow_mut(KeyRouter::clear);
+            TEMPORARILY_AWAY.store(true, Ordering::Release);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            crate::lobby::open_running();
+        }
+        WM_APP_RESUME_SESSION => unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        },
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
                 crate::toolbar::dismiss();
+            } else {
+                TEMPORARILY_AWAY.store(false, Ordering::Release);
             }
             place_picture(hwnd);
             invalidate_caption(hwnd);

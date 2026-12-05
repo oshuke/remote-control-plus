@@ -158,26 +158,18 @@ class HardwareInputLogicTest {
     }
 
     @Test
-    fun touchModesCycleWithoutManualPeripheralMode() {
+    fun touchscreenModesCycleBetweenDirectAndTrackpad() {
         assertEquals(TouchMode.Trackpad, nextTouchMode(TouchMode.Direct))
         assertEquals(TouchMode.Direct, nextTouchMode(TouchMode.Trackpad))
-        assertEquals(TouchMode.Trackpad, nextTouchMode(TouchMode.Peripheral))
     }
 
     @Test
-    fun peripheralModeKeepsDirectTouchAndTouchWheel() {
-        assertEquals(TouchMode.Direct, touchGestureMode(TouchMode.Peripheral))
-        assertEquals(TouchMode.Trackpad, touchGestureMode(TouchMode.Trackpad))
-        assertTrue(virtualWheelVisible(TouchMode.Peripheral))
-        assertTrue(virtualWheelVisible(TouchMode.Direct))
-        assertTrue(virtualWheelVisible(TouchMode.Trackpad))
-    }
-
-    @Test
-    fun onlyPeripheralModeFollowsHostCursorReports() {
-        assertTrue(shouldFollowHostCursor(TouchMode.Peripheral))
-        assertFalse(shouldFollowHostCursor(TouchMode.Direct))
-        assertFalse(shouldFollowHostCursor(TouchMode.Trackpad))
+    fun combinedMouseAndKeyboardMustHaveLetterKeysToHideSoftKeyboard() {
+        val sources = InputDevice.SOURCE_MOUSE or InputDevice.SOURCE_KEYBOARD
+        assertFalse(isPeripheralKeyboard("USB receiver", sources, false, 4, false))
+        assertTrue(isPeripheralKeyboard("USB receiver", sources, false, 4, true))
+        assertFalse(isPeripheralKeyboard("USB mouse", InputDevice.SOURCE_MOUSE, false, 4, true))
+        assertFalse(isPeripheralKeyboard("Virtual keyboard", sources, true, 4, true))
     }
 
     @Test
@@ -283,6 +275,21 @@ class HardwareInputLogicTest {
         tracker.handle(MotionEvent.ACTION_POINTER_UP, 2, 101f, 100f, 0, 0, 2_120L)
         tracker.handle(MotionEvent.ACTION_UP, 1, 101f, 100f, 0, 0, 2_130L)
         assertEquals(listOf(1 to true, 1 to false), buttons)
+    }
+
+    @Test
+    fun externalTouchpadFingerLiftDoesNotJumpTheCursor() {
+        val moves = mutableListOf<Pair<Int, Int>>()
+        val tracker = HardwareTouchpadTracker(
+            onMove = { dx, dy -> moves += dx to dy },
+            onButton = { _, _ -> },
+            onWheel = { _, _ -> },
+        )
+        tracker.handle(MotionEvent.ACTION_DOWN, 1, 100f, 100f, 0, 0, 1_000L)
+        tracker.handle(MotionEvent.ACTION_POINTER_DOWN, 2, 150f, 100f, 0, 0, 1_010L)
+        tracker.handle(MotionEvent.ACTION_POINTER_UP, 1, 100f, 100f, 0, 0, 1_020L)
+        tracker.handle(MotionEvent.ACTION_MOVE, 1, 105f, 100f, 0, 0, 1_030L)
+        assertEquals(listOf(11 to 0), moves)
     }
 
     @Test

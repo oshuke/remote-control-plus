@@ -1036,7 +1036,7 @@ fn spawn_ctrl_read(
                 }
                 Msg::ProbeReply { x, y } => sh.probe.lock().unwrap().push((x, y)),
                 Msg::Desktop { name } => log!("host desktop: {name}"),
-                Msg::Monitors { list, current } => {
+                Msg::Monitors { list, current, .. } => {
                     let names: Vec<String> = list
                         .iter()
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
@@ -2097,9 +2097,11 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     let mut pending_present = false;
     const MINIMIZE_THROTTLE_AFTER: Duration = Duration::from_secs(2);
     const MINIMIZE_THROTTLE_FPS: u8 = 5;
+    const TEMPORARY_LEAVE_LIMIT: Duration = Duration::from_secs(3 * 60);
     let mut was_minimized = false;
     let mut minimized_since: Option<Instant> = None;
     let mut throttled = false;
+    let mut away_since: Option<Instant> = None;
     let mut was_reconnecting = false;
     while !sh.quit.load(Ordering::Relaxed) {
         if dstate.needs_rebuild || pres.is_none() {
@@ -2166,7 +2168,24 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             pending_present = true;
         }
         was_minimized = minimized;
-        if minimized {
+        if minimized && window::TEMPORARILY_AWAY.load(Ordering::Acquire) {
+            last_shown = None;
+            if let Some(since) = away_since {
+                if since.elapsed() >= TEMPORARY_LEAVE_LIMIT {
+                    status(&format!("closed\t{}", tr("临时离开已满 3 分钟", "Away for 3 minutes")));
+                    sh.quit.store(true, Ordering::Relaxed);
+                    window::close();
+                    break;
+                }
+                if was_reconnecting && !reconnecting {
+                    let _ = sh.ctrl.send(Msg::Throttle { fps: crate::proto::THROTTLE_AWAY });
+                }
+            } else {
+                away_since = Some(Instant::now());
+                let _ = sh.ctrl.send(Msg::Throttle { fps: crate::proto::THROTTLE_AWAY });
+                status("away");
+            }
+        } else if minimized {
             // Time spent minimized is no gap in the picture.
             last_shown = None;
             let since = *minimized_since.get_or_insert_with(Instant::now);
@@ -2178,9 +2197,14 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             }
         } else {
             minimized_since = None;
-            if throttled {
+            let resumed = away_since.take().is_some();
+            if throttled || resumed {
                 throttled = false;
                 let _ = sh.ctrl.send(Msg::Throttle { fps: 0 });
+            }
+            if resumed {
+                let _ = sh.ctrl.send(Msg::RequestKeyframe);
+                status("back");
             }
         }
         was_reconnecting = reconnecting;

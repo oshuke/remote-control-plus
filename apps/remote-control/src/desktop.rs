@@ -270,18 +270,18 @@ pub fn allow_rdp_pipe_session(
 
 /// Why the input desktop is not the user's desktop: a UAC prompt
 /// (consent.exe is running) or the lock screen (or another secure screen).
-/// `HINT_NONE` only when the user's own desktop is shown.
+/// `HINT_NONE` when the user's desktop is shown or the service is streaming UAC.
 ///
 /// This is reported even when the service can capture Winlogon: the viewer
 /// needs the lock signal to offer fingerprint auto-unlock, and a capturable
 /// lock screen is still a lock screen.
-pub fn secure_screen_hint() -> u8 {
-    secure_screen_hint_from(user_desktop_shown(), process_running("consent.exe"))
+pub fn secure_screen_hint(secure_video_ready: bool) -> u8 {
+    secure_screen_hint_from(user_desktop_shown(), process_running("consent.exe"), secure_video_ready)
 }
 
-fn secure_screen_hint_from(user_desktop_shown: bool, uac_running: bool) -> u8 {
+fn secure_screen_hint_from(user_desktop_shown: bool, uac_running: bool, secure_video_ready: bool) -> u8 {
     use crate::proto::{HINT_LOCKED, HINT_NONE, HINT_UAC};
-    if user_desktop_shown {
+    if user_desktop_shown || (uac_running && secure_video_ready) {
         return HINT_NONE;
     }
     if uac_running { HINT_UAC } else { HINT_LOCKED }
@@ -363,10 +363,11 @@ mod tests {
     #[test]
     fn secure_screen_hint_reports_lock_even_when_capture_is_possible() {
         use crate::proto::{HINT_LOCKED, HINT_NONE, HINT_UAC};
-        assert_eq!(super::secure_screen_hint_from(true, false), HINT_NONE);
-        assert_eq!(super::secure_screen_hint_from(false, true), HINT_UAC);
+        assert_eq!(super::secure_screen_hint_from(true, false, false), HINT_NONE);
+        assert_eq!(super::secure_screen_hint_from(false, true, false), HINT_UAC);
+        assert_eq!(super::secure_screen_hint_from(false, true, true), HINT_NONE);
         // The service helper can capture Winlogon, but the viewer still needs
         // this signal to offer fingerprint auto-unlock.
-        assert_eq!(super::secure_screen_hint_from(false, false), HINT_LOCKED);
+        assert_eq!(super::secure_screen_hint_from(false, false, true), HINT_LOCKED);
     }
 }

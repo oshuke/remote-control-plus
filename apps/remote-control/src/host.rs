@@ -34,7 +34,7 @@ use crate::{
         VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, read_msg,
     },
-    vdisplay::{DisplayKind, DpiApply, DriverState, VirtualDisplayManager},
+    vdisplay::{DisplayKind, DriverState, VirtualDisplayManager},
     video_tx::VideoTx,
 };
 
@@ -229,9 +229,9 @@ pub async fn session(
     if !still_active {
         let protected = privacy.protected_display();
         if protected.is_some() {
-            privacy.on_peer_disconnected(&peer_id, session_id, disconnect_grace, lock_on_disconnect);
-        } else if lock_on_disconnect {
-            privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+            privacy.on_peer_disconnected(&peer_id, session_id, disconnect_grace, true);
+        } else {
+            privacy.lock_after_disconnect(&peer_id, disconnect_grace);
         }
         if let Some(vd) = &vdisplay {
             vd.on_peer_disconnected(&peer_id, protected.as_deref());
@@ -356,6 +356,12 @@ async fn stream(
     };
     let initial_mons = {
         let sh = sh.clone();
+        let target_id = privacy_target_id
+            .clone()
+            .or_else(|| privacy_active.then(|| privacy.protected_display()).flatten());
+        if let Some(target_id) = target_id {
+            crate::monitors::set_virtual_target(&sh.monitors, Some(target_id));
+        }
         tokio::task::spawn_blocking(move || crate::monitors::probe(&sh.monitors))
             .await
             .unwrap_or_default()
@@ -365,13 +371,14 @@ async fn stream(
         log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
     }
     let last_id = vdisp_hello.last_display_id.as_str();
-    if let Some(target_id) = privacy_target_id {
+    let wanted_id = crate::monitors::startup_wanted_id(
+        privacy_target_id.as_deref(),
+        last_id,
+        &initial_mons,
+    );
+    if let Some(target_id) = wanted_id {
+        crate::monitors::set_virtual_target(&sh.monitors, privacy_active.then(|| target_id.clone()));
         crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), false);
-    } else if !last_id.is_empty()
-        && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
-    {
-        // Rule 1: controller's previously viewed display on this host is still present.
-        crate::monitors::set_wanted_id(&sh.monitors, Some(last_id.to_string()), false);
     } else if initial_mons.is_empty()
         && !rdp_active
         && !privacy_active
@@ -425,63 +432,15 @@ async fn stream(
     }
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
-    let use_mirror = init_driver_state == DriverState::Installed && !rdp_active;
     let _ = wtx.send(driver_status_msg(init_driver_state));
-    let mirror_spec = match vdisp_hello.auto_mode {
-        1 => Some(vdisp_hello.auto_spec),
-        2 => Some(vdisp_hello.saved_spec),
-        // A first connection (`0`) still gets a virtual clone when the host has
-        // a physical desktop. `0` only has to keep its "prompt when headless"
-        // meaning; the mirror branch below requires an existing physical monitor.
-        0 if vdisp_hello.auto_spec.width > 0
-            && vdisp_hello.auto_spec.height > 0
-            && vdisp_hello.auto_spec.hz > 0 =>
-        {
-            Some(vdisp_hello.auto_spec)
-        }
-        _ => None,
-    };
-    if !privacy_active
-        && !read_only
-        && privacy.protected_display().is_none()
-        && use_mirror
-        && initial_mons.iter().any(|monitor| !monitor.is_virtual)
-        && let Some(spec) = mirror_spec
-    {
-        // The controller opted into an automatically matched virtual display.
-        // Even with privacy off, stream that virtual output and clone the
-        // primary desktop onto it instead of streaming the physical monitor.
-        match tokio::task::spawn_blocking({
-            let privacy = privacy.clone();
-            let peer_id = peer_id.clone();
-            let peer_name = peer_name.clone();
-            move || privacy.start_mirror(&peer_id, &peer_name, spec, session_id)
-        })
-        .await
-        {
-            Ok(Ok(target_id)) => {
-                crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
-            }
-            Ok(Err(error)) => {
-                log!("privacy: mirror-only virtual display could not start: {error:#}");
-                let _ = wtx.send(Msg::Notice {
-                    message: crate::i18n::tr(
-                        "未能建立虚拟屏复制画面，已改用实体显示器",
-                        "Could not start the mirrored virtual display; using the physical monitor",
-                    )
-                    .into(),
-                });
-            }
-            Err(error) => {
-                log!("privacy: mirror-only task failed: {error}");
-            }
-        }
-    }
     if privacy_active {
         sh.privacy_screen_enabled.store(true, Ordering::Release);
     }
-    if let Some(protected) = privacy.protected_display() {
-        crate::monitors::set_wanted_id(&sh.monitors, Some(protected), true);
+    if privacy_active {
+        if let Some(protected) = privacy.protected_display() {
+            crate::monitors::set_virtual_target(&sh.monitors, Some(protected.clone()));
+            crate::monitors::set_wanted_id(&sh.monitors, Some(protected), true);
+        }
     }
     let _ = wtx.send(Msg::PrivacyScreenState { on: privacy_active, error: privacy_err, allowed: allow_privacy });
     let pipe = {
@@ -797,13 +756,14 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
     while conn.close_reason().is_none() {
         tick.tick().await;
         let no_display = sh.no_display.load(Ordering::Relaxed);
+        let secure_video_ready = sh.secure_video_ready.load(Ordering::Acquire);
         let hint = tokio::task::spawn_blocking(move || {
             if crate::desktop::active_rdp_session() {
                 HINT_RDP
             } else if no_display {
                 HINT_NO_DISPLAY
             } else {
-                crate::desktop::secure_screen_hint()
+                crate::desktop::secure_screen_hint(secure_video_ready)
             }
         })
         .await
@@ -969,13 +929,16 @@ async fn control_loop(
                     privacy.clone().enable(peer_id, peer_name, Some(privacy_spec), session_id).map(|target_id| {
                         sh.target_window.store(0, Ordering::Release);
                         sh.privacy_screen_enabled.store(true, Ordering::Release);
+                        crate::monitors::set_virtual_target(&sh.monitors, Some(target_id.clone()));
                         crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
                     })
                 } else {
-                    privacy.clone().disable_for_session_to_mirror(session_id).map(|(closed, mirror)| {
+                    privacy.clone().disable_for_session(session_id, false).map(|closed| {
                         if closed {
                             sh.privacy_screen_enabled.store(false, Ordering::Release);
-                            crate::monitors::set_wanted_id(&sh.monitors, mirror, true);
+                            crate::monitors::set_virtual_target(&sh.monitors, None);
+                            crate::monitors::set_wanted_id(&sh.monitors, None, true);
+                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
                     })
                 };
@@ -1253,6 +1216,7 @@ async fn control_loop(
                         Ok(Ok(target_id)) => {
                             sh.target_window.store(0, Ordering::Release);
                             sh.privacy_screen_enabled.store(true, Ordering::Release);
+                            crate::monitors::set_virtual_target(&sh.monitors, Some(target_id.clone()));
                             crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
                             let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
                             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1275,27 +1239,18 @@ async fn control_loop(
                     }
                 } else {
                     let res = tokio::task::spawn_blocking(move || {
-                        p.disable_for_session_to_mirror(session_id)
+                        p.disable_for_session(session_id, false)
                     })
                     .await;
                     match res {
-                        Ok(Ok((closed, mirror))) => {
+                        Ok(Ok(closed)) => {
                             if closed {
                                 sh.target_window.store(0, Ordering::Release);
                                 sh.privacy_screen_enabled.store(false, Ordering::Release);
-                                crate::monitors::set_wanted_id(&sh.monitors, mirror.clone(), true);
+                                crate::monitors::set_virtual_target(&sh.monitors, None);
+                                crate::monitors::set_wanted_id(&sh.monitors, None, true);
                                 let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy });
                                 let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
-                                if mirror.is_none() {
-                                    let _ = wtx.send(Msg::PrivacyScreenState {
-                                        on: false,
-                                        allowed: allow_privacy,
-                                        error: crate::i18n::tr(
-                                            "隐私屏已关闭，但无法建立虚拟屏复制画面",
-                                            "Privacy screen is off, but the mirrored virtual display could not be established",
-                                        ).into(),
-                                    });
-                                }
                             } else {
                                 let _ = wtx.send(Msg::PrivacyScreenState {
                                     on: true,
@@ -1390,76 +1345,29 @@ async fn control_loop(
                     sh.quality_changed.store(true, Ordering::Release);
                 }
             }
-            Msg::DisplayScale { percent } => {
-                let percent = percent.clamp(100, 500);
-                let mut virtual_target = crate::monitors::current_virtual(&sh.monitors);
-                if virtual_target.is_none()
-                    && let Some(protected) = privacy.protected_display()
+            Msg::DisplayScale { .. } | Msg::Notice { .. } => {}
+            Msg::VirtualDisplayScale { id, percent } => {
+                if !matches!(percent, 100 | 125 | 150 | 175 | 200)
+                    || !crate::monitors::is_current_virtual(&sh.monitors, &id)
                 {
-                    virtual_target = vdisplay
-                        .and_then(|manager| manager.list().into_iter().find(|display| display.id == protected));
+                    continue;
                 }
-                let display_name = virtual_target
-                    .is_none()
-                    .then(|| crate::monitors::current_name(&sh.monitors))
-                    .flatten();
-                if virtual_target.is_some() || display_name.is_some() {
-                    let result = tokio::task::spawn_blocking(move || {
-                        if let Some(display) = virtual_target {
-                            crate::vdisplay::set_display_dpi_for_target(
-                                display.adapter_luid,
-                                display.target_id,
-                                percent,
-                            )
-                        } else if let Some(name) = display_name {
-                            crate::vdisplay::set_display_dpi(&name, percent)
-                        } else {
-                            DpiApply::Failed
-                        }
-                    })
-                    .await
-                    .unwrap_or(DpiApply::Failed);
-                    match result {
-                        DpiApply::Applied => {
-                            log!("viewer set Windows display scale to {percent}%");
-                            let message = if crate::i18n::is_en() {
-                                format!("Display scaling set to {percent}%")
-                            } else {
-                                format!("显示缩放已设置为 {percent}%")
-                            };
-                            let _ = wtx.send(Msg::Notice { message });
-                        }
-                        DpiApply::Unchanged => {
-                            log!("viewer display scale was already {percent}%");
-                            let message = if crate::i18n::is_en() {
-                                format!("Display scaling is already {percent}%")
-                            } else {
-                                format!("当前已经是 {percent}% 显示缩放")
-                            };
-                            let _ = wtx.send(Msg::Notice { message });
-                        }
-                        DpiApply::Failed => {
-                            let _ = wtx.send(Msg::Notice {
-                                message: crate::i18n::tr(
-                                    "无法修改被控电脑的显示缩放",
-                                    "Could not change the host display scaling",
-                                )
-                                .into(),
-                            });
-                            log!("viewer display scale {percent}% was not applied");
-                        }
+                let privacy = privacy.clone();
+                let result = tokio::task::spawn_blocking(move || privacy.set_virtual_display_scale(&id, percent)).await;
+                let message = match result {
+                    Ok(Ok(Some(actual))) => {
+                        let label = crate::i18n::tr("虚拟屏缩放", "Virtual display scale");
+                        format!("{label} {actual}%")
                     }
-                } else {
-                    let _ = wtx.send(Msg::Notice {
-                        message: crate::i18n::tr(
-                            "当前没有可调整缩放的被控显示器",
-                            "There is no host display available for scaling",
-                        )
-                        .into(),
-                    });
-                }
+                    Ok(Ok(None)) => continue,
+                    Ok(Err(error)) => error.to_string(),
+                    Err(error) => {
+                        log!("virtual display scale task failed: {error}");
+                        continue;
+                    }
+                };
+                let _ = wtx.send(Msg::Notice { message });
             }
-            Msg::Notice { .. } => {}
             Msg::SelectMonitor { index } => {
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);

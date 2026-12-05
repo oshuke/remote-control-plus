@@ -135,11 +135,13 @@ class TouchGestureLogicTest {
         fun newController(
             touchSlop: Float = 24f,
             densityScale: Float = 1f,
+            tapHistory: DirectTapHistory = DirectTapHistory(),
         ): DirectGestureController = DirectGestureController(
             touchSlop = touchSlop,
             pinchSlopPx = 54f,
             callbacks = callbacks,
             densityScale = densityScale,
+            tapHistory = tapHistory,
         )
     }
 
@@ -434,10 +436,13 @@ class TouchGestureLogicTest {
     @Test
     fun directTapFiresLeftClickAtPosition() {
         val host = FakeDirectHost()
-        val ctrl = host.newController()
+        val tapHistory = DirectTapHistory()
+        val ctrl = host.newController(tapHistory = tapHistory)
 
         ctrl.onFirstDown(Offset(320f, 440f), 100L)
         assertTrue(ctrl.onPointerUpdate(emptyList(), 160L))
+        assertEquals(listOf("rippleL"), host.events)
+        tapHistory.flush()
         assertEquals(listOf("rippleL", "to(320,440)", "L:down", "L:up", "relMod"), host.events)
     }
 
@@ -478,13 +483,30 @@ class TouchGestureLogicTest {
     }
 
     @Test
-    fun directLongPressThenMoveStartsLeftDrag() {
+    fun directLongPressThenMoveStillRightClicks() {
         val host = FakeDirectHost()
         val ctrl = host.newController()
-
         ctrl.onFirstDown(Offset(300f, 400f), 100L)
         ctrl.onLongPressTimeout()
         ctrl.onPointerUpdate(listOf(Offset(450f, 400f)), 500L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 540L))
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(listOf("rippleR", "to(300,400)", "R:down", "R:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun directDoubleTapThenMoveStartsLeftDrag() {
+        val host = FakeDirectHost()
+        val tapHistory = DirectTapHistory()
+        val first = host.newController(tapHistory = tapHistory)
+        first.onFirstDown(Offset(300f, 400f), 100L)
+        assertTrue(first.onPointerUpdate(emptyList(), 145L))
+        first.onGestureFinally()
+        assertEquals(listOf("rippleL"), host.events)
+        host.events.clear()
+        val ctrl = host.newController(tapHistory = tapHistory)
+        ctrl.onFirstDown(Offset(300f, 400f), 220L)
+        ctrl.onPointerUpdate(listOf(Offset(450f, 400f)), 245L)
 
         assertEquals(DirectGesture.Dragging, ctrl.mode)
         assertTrue(ctrl.leftButtonDown)
@@ -494,10 +516,11 @@ class TouchGestureLogicTest {
             host.events,
         )
 
-        ctrl.onPointerUpdate(listOf(Offset(500f, 420f)), 520L)
-        assertTrue(ctrl.onPointerUpdate(emptyList(), 540L))
+        ctrl.onPointerUpdate(listOf(Offset(500f, 420f)), 265L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 285L))
         assertFalse(ctrl.leftButtonDown)
         assertFalse(host.dragActive)
+        tapHistory.flush()
         assertEquals(
             listOf(
                 "to(300,400)",
@@ -514,6 +537,23 @@ class TouchGestureLogicTest {
             host.events,
         )
         assertTrue(host.events.none { it.startsWith("R:") || it == "rippleR" })
+    }
+
+    @Test
+    fun directDoubleTapWithoutMovingSendsTwoClicks() {
+        val host = FakeDirectHost()
+        val tapHistory = DirectTapHistory()
+        val pos = Offset(300f, 400f)
+        val first = host.newController(tapHistory = tapHistory)
+        first.onFirstDown(pos, 100L)
+        assertTrue(first.onPointerUpdate(emptyList(), 145L))
+        first.onGestureFinally()
+
+        val second = host.newController(tapHistory = tapHistory)
+        second.onFirstDown(pos, 220L)
+        assertTrue(second.onPointerUpdate(emptyList(), 245L))
+        tapHistory.flush()
+        assertEquals(listOf("L:down", "L:up", "L:down", "L:up"), host.events.filter { it.startsWith("L:") })
     }
 
     @Test

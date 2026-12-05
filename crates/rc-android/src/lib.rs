@@ -612,6 +612,17 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeOnBackgro
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetTemporarilyAway(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    away: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_temporarily_away(away != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePasteCode(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
@@ -973,15 +984,14 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivac
     }
 }
 
-/// Viewer -> host: switch Windows' per-monitor display scaling (DPI).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDisplayScale(
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetVirtualDisplayScale(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
     percent: jint,
 ) {
     if let Some(eng) = get_engine() {
-        eng.set_display_scale(percent.clamp(100, 500) as u16);
+        eng.set_virtual_display_scale(percent.clamp(100, 200) as u16);
     }
 }
 

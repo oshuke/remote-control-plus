@@ -534,114 +534,6 @@ impl NetCheck {
     }
 }
 
-#[derive(Clone, Default)]
-enum UpdatePhase {
-    #[default]
-    Idle,
-    Checking,
-    UpToDate,
-    Available(crate::update::Manifest),
-    Downloading {
-        version: String,
-        done: u64,
-        total: Option<u64>,
-    },
-    ReadyToApply(std::path::PathBuf),
-    Error(String),
-}
-
-#[derive(Clone, Default)]
-struct SelfUpdate {
-    state: Arc<Mutex<UpdatePhase>>,
-}
-
-impl SelfUpdate {
-    fn snapshot(&self) -> UpdatePhase {
-        self.state.lock().unwrap().clone()
-    }
-
-    fn take_ready(&self) -> Option<std::path::PathBuf> {
-        let mut s = self.state.lock().unwrap();
-        if let UpdatePhase::ReadyToApply(path) = &*s {
-            let out = path.clone();
-            *s = UpdatePhase::Idle;
-            Some(out)
-        } else {
-            None
-        }
-    }
-
-    fn fail(&self, msg: String) {
-        *self.state.lock().unwrap() = UpdatePhase::Error(msg);
-    }
-
-    fn start_check(&self, ctx: &egui::Context) {
-        if super::backend::PREVIEW {
-            self.fail(tr("预览版不检查更新", "The preview does not check for updates").into());
-            ctx.request_repaint();
-            return;
-        }
-        {
-            let mut s = self.state.lock().unwrap();
-            if matches!(*s, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(_)) {
-                return;
-            }
-            *s = UpdatePhase::Checking;
-        }
-        ctx.request_repaint();
-        let state = self.state.clone();
-        let ctx = ctx.clone();
-        let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => match rt.block_on(crate::update::check()) {
-                    Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate,
-                    Ok(crate::update::CheckResult::Available(m)) => UpdatePhase::Available(m),
-                    Err(e) => UpdatePhase::Error(format!("{e:#}")),
-                },
-                Err(e) => UpdatePhase::Error(format!("{e:#}")),
-            };
-            *state.lock().unwrap() = next;
-            ctx.request_repaint();
-        });
-    }
-
-    fn start_download(&self, ctx: &egui::Context, manifest: crate::update::Manifest) {
-        let version = manifest.version.trim().trim_start_matches('v').to_string();
-        {
-            let mut s = self.state.lock().unwrap();
-            if matches!(*s, UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(_)) {
-                return;
-            }
-            *s = UpdatePhase::Downloading { version: version.clone(), done: 0, total: None };
-        }
-        ctx.request_repaint();
-        let state = self.state.clone();
-        let ctx = ctx.clone();
-        let _ = std::thread::Builder::new().name("update-dl".into()).spawn(move || {
-            let mut last_repaint = Instant::now();
-            let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => match rt.block_on(crate::update::download_and_stage(&manifest, |done, total| {
-                    *state.lock().unwrap() = UpdatePhase::Downloading {
-                        version: version.clone(),
-                        done,
-                        total,
-                    };
-                    if last_repaint.elapsed() >= Duration::from_millis(80) || Some(done) == total {
-                        last_repaint = Instant::now();
-                        ctx.request_repaint();
-                    }
-                })) {
-                    Ok(path) => UpdatePhase::ReadyToApply(path),
-                    Err(e) => UpdatePhase::Error(format!("{e:#}")),
-                },
-                Err(e) => UpdatePhase::Error(format!("{e:#}")),
-            };
-            *state.lock().unwrap() = next;
-            ctx.request_repaint();
-        });
-    }
-}
-
 struct RemoteConfigModal {
     id: EndpointId,
     name: String,
@@ -725,7 +617,6 @@ pub struct App {
     highlight_settings: Option<(SettingsTarget, Instant)>,
     focus_name: bool,
     skill_state: crate::term::SkillState,
-    self_update: SelfUpdate,
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     host_only: bool,
@@ -789,7 +680,6 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 highlight_settings: None,
                 focus_name: false,
                 skill_state: crate::term::skill_state(),
-                self_update: SelfUpdate::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
                 fleet_mode: false,
@@ -3032,6 +2922,9 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
         Some(SessionInfo { state: SessionState::Paused, .. }) => {
             return (tr("控制中 · 画面暂停", "Controlling · Video paused").into(), pal().amber_text, false);
         }
+        Some(SessionInfo { state: SessionState::Away, .. }) => {
+            return (tr("临时离开 · 点击恢复", "Away · Click to resume").into(), pal().amber_text, false);
+        }
         None => {}
     }
     if d.ask == Ask::Out {
@@ -4005,31 +3898,6 @@ impl host::LobbyApp for App {
                             }
                             Err(err) => m.error = Some(err),
                         }
-                    }
-                }
-            }
-        }
-        if let Some(stage) = self.self_update.take_ready() {
-            let controlling_others = !self.b.sessions().is_empty();
-            let being_controlled = snap.hosting.is_some();
-            if controlling_others {
-                let msg = tr("当前正在远控其他设备，请先关闭远控窗口后再更新", "Close active viewer windows before updating");
-                self.self_update.fail(msg.into());
-                self.toast(Tone::Warn, msg);
-            } else {
-                let svc = self.b.service_installed() && !self.b.service_other();
-                if being_controlled
-                    && let Err(e) = crate::update::can_apply_unattended(svc)
-                {
-                    let msg = format!("{e:#}");
-                    self.self_update.fail(msg.clone());
-                    self.toast(Tone::Warn, msg);
-                } else {
-                    self.b.prepare_for_self_update();
-                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, true) {
-                        let msg = format!("{e:#}");
-                        self.self_update.fail(msg.clone());
-                        self.toast(Tone::Err, msg);
                     }
                 }
             }
@@ -5470,12 +5338,16 @@ impl App {
         // A session that was up and connects again is reconnecting (`view.rs`
         // says `connecting` again after a drop or a route switch): the card
         // stays green.
-        let up = matches!(state, Some(SessionState::Connected | SessionState::Paused));
+        let up = matches!(state, Some(SessionState::Connected | SessionState::Paused | SessionState::Away));
         let was_up: bool = ctx.data(|m| m.get_temp(id.with("up"))).unwrap_or(false);
         let reconnecting = was_up && state == Some(SessionState::Connecting);
         let ctl = up || reconnecting;
         ctx.data_mut(|m| m.insert_temp(id.with("up"), ctl));
-        let tap = if renaming || session.is_some() || asked || d.ask == Ask::Out {
+        let tap = if renaming {
+            Tap::Nothing
+        } else if state == Some(SessionState::Away) {
+            Tap::Control
+        } else if session.is_some() || asked || d.ask == Ask::Out {
             Tap::Nothing
         } else if unreachable {
             Tap::Why
@@ -6932,108 +6804,19 @@ impl App {
             });
         }
 
-        let phase = self.self_update.snapshot();
-        let controlling_others = !self.b.sessions().is_empty();
-        let being_controlled = snap.hosting.is_some() || snap.asking.is_some();
         let title = format!("{} v{}", crate::identity::PRODUCT_NAME, crate::update::APP_VERSION);
-        let desc = match &phase {
-            UpdatePhase::Idle => tr("仅支持手动检查更新，不在后台自动弹窗", "Check for updates manually; never prompts in background").to_string(),
-            UpdatePhase::Checking => tr("正在检查更新…", "Checking for updates…").to_string(),
-            UpdatePhase::UpToDate => tr("已是最新版本", "You are on the latest version").to_string(),
-            UpdatePhase::Available(m) => {
-                let next = m.version.trim().trim_start_matches('v');
-                let note = m.notes.lines().next().map(str::trim).unwrap_or("");
-                if is_en() {
-                    if note.is_empty() {
-                        format!("New version v{next} available")
-                    } else {
-                        format!("New version v{next} available · {note}")
-                    }
-                } else if note.is_empty() {
-                    format!("发现新版本 v{next}")
-                } else {
-                    format!("发现新版本 v{next} · {note}")
-                }
-            }
-            UpdatePhase::Downloading { version, done, total } => match total.filter(|&t| t > 0) {
-                Some(t) => {
-                    let pct = done.saturating_mul(100) / t;
-                    if is_en() {
-                        format!("Downloading v{version} · {pct}% ({:.1} / {:.1} MB)", *done as f64 / 1e6, t as f64 / 1e6)
-                    } else {
-                        format!("正在下载 v{version} · {pct}%（{:.1} / {:.1} MB）", *done as f64 / 1e6, t as f64 / 1e6)
-                    }
-                }
-                None => {
-                    if is_en() {
-                        format!("Downloading v{version} ({:.1} MB)…", *done as f64 / 1e6)
-                    } else {
-                        format!("正在下载 v{version}（{:.1} MB）…", *done as f64 / 1e6)
-                    }
-                }
-            },
-            UpdatePhase::ReadyToApply(_) => tr("正在应用更新并重启…", "Applying update and restarting…").to_string(),
-            UpdatePhase::Error(e) => {
-                if is_en() {
-                    format!("Update check failed: {e}")
-                } else {
-                    format!("更新失败：{e}")
-                }
-            }
-        };
         set_head(ui, tr("关于", "About"), None);
         group(ui, |ui| {
-            Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).first(true).show(ui, |ui| match &phase {
-                UpdatePhase::Idle => {
-                    if Btn::new(tr("检查更新", "Check for Updates")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
+            Item::new(Lead::Icon(ic::INFO), &title)
+                .desc(tr("从 GitHub 下载 Plus 修改版 EXE", "Download the Plus EXE from GitHub"))
+                .first(true)
+                .show(ui, |ui| {
+                    if Btn::new(tr("检查更新", "Check for Updates")).show(ui).clicked()
+                        && let Err(error) = crate::doctor::open_shell_target(&crate::update::windows_download_url())
+                    {
+                        self.toast(Tone::Err, format!("{error:#}"));
                     }
-                }
-                UpdatePhase::Checking => {
-                    Btn::new(tr("检查中…", "Checking…")).enabled(false).show(ui);
-                }
-                UpdatePhase::UpToDate => {
-                    if Btn::new(tr("重新检查", "Check Again")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
-                    }
-                }
-                UpdatePhase::Available(m) => {
-                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
-                    }
-                    if Btn::new(tr("立即更新", "Update Now")).look(Look::Primary).show(ui).clicked() {
-                        if controlling_others {
-                            self.toast(
-                                Tone::Warn,
-                                tr("当前正在远控其他设备，请先关闭远控窗口后再更新", "Close active viewer windows before updating"),
-                            );
-                        } else {
-                            let svc = self.b.service_installed() && !self.b.service_other();
-                            if being_controlled
-                                && let Err(e) = crate::update::can_apply_unattended(svc)
-                            {
-                                self.toast(Tone::Warn, format!("{e:#}"));
-                            } else {
-                                if being_controlled {
-                                    self.toast(
-                                        Tone::Info,
-                                        tr("正在下载更新，完成后将短暂断开并自动重连", "Downloading update; remote session will reconnect automatically"),
-                                    );
-                                }
-                                self.self_update.start_download(ui.ctx(), m.clone());
-                            }
-                        }
-                    }
-                }
-                UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(_) => {
-                    Btn::new(tr("更新中…", "Updating…")).enabled(false).show(ui);
-                }
-                UpdatePhase::Error(_) => {
-                    if Btn::new(tr("重试", "Retry")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
-                    }
-                }
-            });
+                });
         });
         ui.spacing_mut().item_spacing = spacing;
     }

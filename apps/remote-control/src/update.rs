@@ -15,6 +15,10 @@ use sha2::{Digest, Sha256};
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
 const GITHUB_REPO: &str = "oshuke/remote-control-plus";
+
+pub fn windows_download_url() -> String {
+    format!("https://github.com/{GITHUB_REPO}/releases/latest/download/remote-control-plus.exe")
+}
 const UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);

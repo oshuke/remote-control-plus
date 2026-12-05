@@ -15,6 +15,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import androidx.compose.ui.graphics.asImageBitmap
@@ -53,7 +54,6 @@ import com.rc.android.model.VdisplayPref
 import com.rc.android.model.normalizeLandscapeDisplaySpec
 import com.rc.android.nativebridge.NativeCallback
 import com.rc.android.nativebridge.RcNative
-import com.rc.android.update.AppUpdater
 import com.rc.android.video.VideoDecoder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -117,23 +117,16 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var initialized = false
 
     private var appContext: Context? = null
-    private var appUpdater: AppUpdater? = null
 
     /** True while a non-virtual keyboard/mouse/touchpad is attached. */
-    private var externalInputAvailable = false
     private var cursorModeSent: Boolean? = null
-    /** Peripheral mode was chosen automatically, so unplugging can restore Trackpad. */
-    private var peripheralAutoEngaged = false
     private var temporaryLeaveDeadlineMs = 0L
-    private val temporaryLeaveGuard = Object()
     private var fingerprintUnlockStore: FingerprintUnlockStore? = null
     private val autoUnlockInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var pendingUnlockDeviceId: String = ""
     private var pendingUnlockPassword: String = ""
 
     /** Lives with the ViewModel so a download keeps going across activity recreation. */
-    fun updater(context: Context): AppUpdater =
-        appUpdater ?: AppUpdater(context).also { appUpdater = it }
 
     val decoder = VideoDecoder(
         onRequestKeyframe = { RcNative.nativeRequestKeyframe() },
@@ -520,57 +513,26 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun setTouchMode(mode: TouchMode) {
-        peripheralAutoEngaged = false
         _ui.update { it.copy(touchMode = mode) }
-        syncCursorMode(mode)
     }
 
-    /**
-     * Peripheral mode is the only mode where the host must keep reporting its
-     * real Windows pointer: there the remote cursor shape/position is the
-     * pointer the user sees, exactly like sitting at the PC.
-     */
-    private fun syncCursorMode(mode: TouchMode) {
-        // An attached physical mouse/touchpad always drives the real Windows
-        // pointer, even if auto-detection could not switch the touch mode.
-        val host = mode == TouchMode.Peripheral || externalInputAvailable
+    private fun syncCursorMode() {
+        val state = _ui.value
+        val host = state.externalMouseAvailable || state.externalTouchpadAvailable
         if (cursorModeSent == host) return
         cursorModeSent = host
         sessionCtrlExecutor.execute { RcNative.nativeSetCursorMode(host) }
     }
 
-    /**
-     * Called when Android reports an external keyboard/mouse/touchpad being
-     * attached or removed. Peripheral mode is exclusive with Direct/Trackpad,
-     * and only auto-engaged mode reverts when the last device disappears.
-     */
-    fun onExternalInputAvailabilityChanged(available: Boolean, mouseAvailable: Boolean = available) {
-        val inputChanged = externalInputAvailable != available
-        externalInputAvailable = available
-        _ui.update { it.copy(externalMouseAvailable = mouseAvailable) }
-        if (!inputChanged) return
-        if (available) {
-            if (_ui.value.touchMode != TouchMode.Peripheral) {
-                peripheralAutoEngaged = true
-                _ui.update { it.copy(touchMode = TouchMode.Peripheral) }
-            }
-            syncCursorMode(_ui.value.touchMode)
-        } else if (_ui.value.touchMode == TouchMode.Peripheral) {
-            peripheralAutoEngaged = false
-            _ui.update { it.copy(touchMode = TouchMode.Direct) }
-            syncCursorMode(TouchMode.Direct)
-        } else {
-            syncCursorMode(_ui.value.touchMode)
+    fun onExternalInputAvailabilityChanged(mouse: Boolean, touchpad: Boolean, keyboard: Boolean) {
+        _ui.update {
+            it.copy(
+                externalMouseAvailable = mouse,
+                externalTouchpadAvailable = touchpad,
+                externalKeyboardAvailable = keyboard,
+            )
         }
-    }
-
-    /** Re-apply auto Peripheral mode when a session enters fullscreen. */
-    private fun applyPeripheralAutoMode() {
-        if (externalInputAvailable && _ui.value.touchMode != TouchMode.Peripheral) {
-            peripheralAutoEngaged = true
-            _ui.update { it.copy(touchMode = TouchMode.Peripheral) }
-            syncCursorMode(TouchMode.Peripheral)
-        }
+        syncCursorMode()
     }
 
     fun setPrivacyScreenEnabled(enabled: Boolean) {
@@ -599,8 +561,23 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHeightPx: Int,
         screenHz: Int = 60,
     ) {
+        val current = _ui.value
+        if (current.temporarilyAway && current.activeDevice?.id == device.id) {
+            if (SystemClock.elapsedRealtime() < temporaryLeaveDeadlineMs) {
+                temporaryLeaveDeadlineMs = 0L
+                _ui.update { it.copy(layer = AppLayer.Hub, temporarilyAway = false) }
+                updatePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
+                sessionCtrlExecutor.execute {
+                    sendWatchWindowsNow()
+                    sendHostQualityNow()
+                    RcNative.nativeSetTemporarilyAway(false)
+                }
+                return
+            }
+            disconnectAndReturnToDevices()
+        }
         val gen = sessionGen.incrementAndGet()
-        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
+        temporaryLeaveDeadlineMs = 0L
         decoder.resetSession()
         audioPlayer.stopAndRelease()
         val phoneSpec = normalizeLandscapeDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
@@ -636,12 +613,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 _ui.value.lockOnDisconnectEnabled,
             )
             if (err.isEmpty()) {
-                // A reconnect starts a fresh host session: re-assert the cursor
-                // mode so Peripheral keeps the real Windows pointer.
                 cursorModeSent = null
-                syncCursorMode(_ui.value.touchMode)
+                syncCursorMode()
                 // Before the handshake goes out: the Hub preview starts at its low preset.
                 sendHostQualityNow()
+                val scale = _ui.value.quality.viewScalePercent
+                if (scale != 100) RcNative.nativeSetVirtualDisplayScale(scale)
             } else {
                 _ui.update { st ->
                     if (sessionGen.get() != gen) {
@@ -659,7 +636,6 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun reconnectActive(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int = 60) {
         val dev = _ui.value.activeDevice ?: return
-        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
         connectToDevice(dev, screenWidthPx, screenHeightPx, screenHz)
     }
 
@@ -685,14 +661,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 sendWatchWindowsNow()
             }
             syncHostQuality()
-            applyPeripheralAutoMode()
         }
     }
 
     fun returnToHub() {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
-            synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
             val needRestore = st.activeWindow != null
             _ui.update {
                 it.copy(
@@ -713,7 +687,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun disconnectAndReturnToDevices() {
         sessionGen.incrementAndGet()
-        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
+        temporaryLeaveDeadlineMs = 0L
         cursorModeSent = null
         decoder.resetSession()
         audioPlayer.stopAndRelease()
@@ -727,39 +701,40 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     /** Keeps the host session alive while the controller is away, with a hard timeout. */
     fun temporarilyLeaveSession() {
-        val deadline = System.currentTimeMillis() + 5 * 60 * 1000L
-        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = deadline }
-        decoder.resetSession()
+        val current = _ui.value
+        if (current.temporarilyAway || current.activeDevice == null ||
+            current.sessionPhase !in listOf(SessionPhase.Connected, SessionPhase.Paused)
+        ) return
+        val durationMs = 3 * 60 * 1000L
+        val deadline = SystemClock.elapsedRealtime() + durationMs
+        temporaryLeaveDeadlineMs = deadline
         audioPlayer.stopAndRelease()
         _ui.update {
-            it.withoutSession().copy(
-                activeDevice = it.activeDevice,
-                sessionPhase = SessionPhase.Paused,
-                phoneSpec = it.phoneSpec,
+            it.copy(
+                layer = AppLayer.Devices,
+                activeWindow = null,
+                temporarilyAway = true,
             )
         }
-        _liveStats.value = LiveStats()
-        _hostCursor.value = HostCursor()
         sessionCtrlExecutor.execute {
             RcNative.nativeReleaseAll()
+            if (current.activeWindow != null) RcNative.nativeFocusWindow(0L)
+            RcNative.nativeSetTemporarilyAway(true)
             sendWatchWindowsNow()
-            sendHostQualityNow()
         }
         viewModelScope.launch {
-            delay(5 * 60 * 1000L)
-            val stillAway = synchronized(temporaryLeaveGuard) {
-                temporaryLeaveDeadlineMs > 0L && System.currentTimeMillis() >= temporaryLeaveDeadlineMs
-            }
-            if (stillAway) {
-                mainHandler.post { disconnectAndReturnToDevices() }
+            delay(durationMs)
+            if (temporaryLeaveDeadlineMs == deadline && _ui.value.temporarilyAway) {
+                disconnectAndReturnToDevices()
             }
         }
         showToast(resolveRcStrings(_ui.value.appLanguage).leaveRemoteToast)
     }
 
-    /** Called when the user returns from the away screen; clears the auto-exit timer. */
-    fun cancelTemporaryLeave() {
-        synchronized(temporaryLeaveGuard) { temporaryLeaveDeadlineMs = 0L }
+    fun expireTemporaryLeaveIfDue() {
+        if (_ui.value.temporarilyAway && SystemClock.elapsedRealtime() >= temporaryLeaveDeadlineMs) {
+            disconnectAndReturnToDevices()
+        }
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
@@ -904,7 +879,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             )
         }
         val inFullscreen = _ui.value.layer == AppLayer.Fullscreen
-        if (inFullscreen) applyPeripheralAutoMode()
         sessionCtrlExecutor.execute {
             RcNative.nativeFocusWindow(window.hwnd)
             if (inFullscreen) {
@@ -923,10 +897,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (next.relayOnly != prev.relayOnly) {
             ioExecutor.execute { RcNative.nativeSetRelayOnly(next.relayOnly) }
         }
+        if (next.viewScalePercent != prev.viewScalePercent) {
+            sessionCtrlExecutor.execute {
+                RcNative.nativeSetVirtualDisplayScale(_ui.value.quality.viewScalePercent)
+            }
+        }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
-            next.mbpsPreset != prev.mbpsPreset ||
-            next.viewScalePercent != prev.viewScalePercent
+            next.mbpsPreset != prev.mbpsPreset
         ) {
             syncHostQuality()
         }
@@ -1061,10 +1039,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun sendWatchWindowsNow() {
         synchronized(watchWindowsLock) {
             val st = _ui.value
-            val keepHomePreview = st.layer == AppLayer.Devices &&
-                st.activeDevice != null &&
-                st.sessionPhase == SessionPhase.Paused
-            val mode = if (st.layer == AppLayer.Hub || keepHomePreview) {
+            val mode = if (st.layer == AppLayer.Hub) {
                 RcNative.WIN_WATCH_FULL
             } else {
                 RcNative.WIN_WATCH_OFF
@@ -1087,15 +1062,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun sendHostQualityNow() {
         synchronized(hostQualityLock) {
             val st = _ui.value
-            // Windows display scaling is independent of the stream preset:
-            // apply it even while the Hub preview is showing, otherwise
-            // tapping a percentage in the Hub quality sheet appears to do
-            // nothing until the user enters fullscreen.
-            RcNative.nativeSetDisplayScale(st.quality.viewScalePercent.coerceIn(100, 200))
-            val keepHomePreview = st.layer == AppLayer.Devices &&
-                st.activeDevice != null &&
-                st.sessionPhase == SessionPhase.Paused
-            if (st.layer == AppLayer.Hub || keepHomePreview) {
+            if (st.layer == AppLayer.Hub) {
                 RcNative.nativeSetQuality(0, 0, HUB_PREVIEW_SHORT, HUB_PREVIEW_FPS, HUB_PREVIEW_KBPS, false, false)
                 return
             }
@@ -1143,10 +1110,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     /** Local input moves the cursor: draw the phone's own until the computer reports again. */
     private fun hideHostCursor() {
-        // Peripheral mode always shows the real Windows pointer: the host keeps
-        // reporting it even right after injection, so hiding it here would only
-        // flicker the arrow on every move.
-        if (_ui.value.touchMode == TouchMode.Peripheral || externalInputAvailable) return
+        val state = _ui.value
+        if (state.externalMouseAvailable || state.externalTouchpadAvailable) return
         _hostCursor.update { it.copy(visible = false) }
     }
 
@@ -1308,6 +1273,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             maybeAutoOpenNoDisplay(
                 st.copy(
                     sessionPhase = phase,
+                    temporarilyAway = st.temporarilyAway &&
+                        phase != SessionPhase.Disconnected && phase != SessionPhase.Error && phase != SessionPhase.Idle,
                     pendingPrivacy = if (phase == SessionPhase.Connected) st.pendingPrivacy else null,
                     sessionMessage = message,
                     layer = if (leave) AppLayer.Hub else st.layer,

@@ -202,11 +202,17 @@ fun DevicesScreen(
     }
 
     // Match android-v2.html: active/checking/asking/unreach/refused stay in 可用电脑, offline goes to 离线.
-    val activeDevices = remember(state.devices) {
-        state.devices.filter { it.status != "offline" || it.ask == "in" }
+    val resumableDevice = state.activeDevice.takeIf { state.temporarilyAway }
+    val activeDevices = remember(state.devices, resumableDevice) {
+        val active = state.devices.filter { it.status != "offline" || it.ask == "in" || it.id == resumableDevice?.id }
+        if (resumableDevice != null && active.none { it.id == resumableDevice.id }) {
+            listOf(resumableDevice) + active
+        } else {
+            active
+        }
     }
-    val offlineDevices = remember(state.devices) {
-        state.devices.filter { it.status == "offline" && it.ask != "in" }
+    val offlineDevices = remember(state.devices, resumableDevice) {
+        state.devices.filter { it.status == "offline" && it.ask != "in" && it.id != resumableDevice?.id }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -426,6 +432,7 @@ fun DevicesScreen(
                                     onRetryDevice = onRetryDevice,
                                     onUnlockPassword = { unlockPasswordDevice = it },
                                     configuredUnlockIds = state.fingerprintConfiguredDeviceIds,
+                                    resumableDeviceId = resumableDevice?.id,
                                 )
                             }
                         } else if (state.devices.isEmpty()) {
@@ -483,6 +490,7 @@ fun DevicesScreen(
                                     onRetryDevice = onRetryDevice,
                                     onUnlockPassword = { unlockPasswordDevice = it },
                                     configuredUnlockIds = state.fingerprintConfiguredDeviceIds,
+                                    resumableDeviceId = null,
                                 )
                             }
                         }
@@ -1024,6 +1032,7 @@ private fun DeviceGroupSection(
     onRetryDevice: (DeviceItem) -> Unit,
     onUnlockPassword: (DeviceItem) -> Unit,
     configuredUnlockIds: Set<String>,
+    resumableDeviceId: String?,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1062,6 +1071,7 @@ private fun DeviceGroupSection(
                                     onRetry = { onRetryDevice(device) },
                                     onUnlockPassword = { onUnlockPassword(device) },
                                     unlockConfigured = device.id in configuredUnlockIds,
+                                    canResume = device.id == resumableDeviceId,
                                 )
                             }
                         }
@@ -1092,6 +1102,7 @@ private fun DeviceGroupSection(
                         onRetry = { onRetryDevice(device) },
                         onUnlockPassword = { onUnlockPassword(device) },
                         unlockConfigured = device.id in configuredUnlockIds,
+                        canResume = device.id == resumableDeviceId,
                     )
                     if (idx < devices.lastIndex) {
                         HairlineDivider(modifier = Modifier.padding(start = 68.dp))
@@ -1120,15 +1131,16 @@ private fun DeviceRow(
     onRetry: () -> Unit,
     onUnlockPassword: () -> Unit,
     unlockConfigured: Boolean,
+    canResume: Boolean,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
     val askIn = device.ask == "in"
     val askOut = device.ask == "out"
-    val isOffline = device.status == "offline" && !askIn
+    val isOffline = device.status == "offline" && !askIn && !canResume
     val isUnreachOrRefused = !askIn && (device.status == "unreachable" || device.status == "refused")
-    val canTapRow = !isRenaming && (device.isOnline || device.status == "checking" || isUnreachOrRefused || askIn)
-    val showHero = device.isOnline && !isOffline && !askIn && !askOut
+    val canTapRow = !isRenaming && (canResume || device.isOnline || device.status == "checking" || isUnreachOrRefused || askIn)
+    val showHero = canResume || (device.isOnline && !isOffline && !askIn && !askOut)
     var menuExpanded by remember { mutableStateOf(false) }
 
     val askPulseState: State<Float>? = if (askIn && animationsActive) {
@@ -1174,6 +1186,7 @@ private fun DeviceRow(
                 pressedScale = 0.988f,
                 onClick = {
                     when {
+                        canResume -> onSelect()
                         askIn -> onAgree()
                         device.isOnline || device.status == "checking" -> onSelect()
                         isUnreachOrRefused -> onRetry()
@@ -1210,6 +1223,7 @@ private fun DeviceRow(
                 onForget = onForget,
                 onUnlockPassword = onUnlockPassword,
                 unlockConfigured = unlockConfigured,
+                canResume = canResume,
             )
         } else {
         Row(
@@ -1402,8 +1416,10 @@ private fun DeviceHeroContent(
     onForget: () -> Unit,
     onUnlockPassword: () -> Unit,
     unlockConfigured: Boolean,
+    canResume: Boolean,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1481,7 +1497,9 @@ private fun DeviceHeroContent(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "连接",
+                    text = if (canResume) {
+                        if (s.isEn) "Resume" else "恢复会话"
+                    } else if (s.isEn) "Connect" else "连接",
                     color = c.onPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,

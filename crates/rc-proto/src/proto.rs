@@ -488,7 +488,7 @@ pub enum Msg {
     AdminResp { ok: bool, payload: String },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
     /// change: all displays, left to right, and the index of the streamed one.
-    Monitors { list: Vec<MonitorDesc>, current: u8 },
+    Monitors { list: Vec<MonitorDesc>, current: u8, virtual_scale: bool },
     /// Viewer -> host: stream display `index` of the latest list.
     SelectMonitor { index: u8 },
     /// Host -> viewer: visible top-level application windows on the host desktop.
@@ -543,6 +543,7 @@ pub enum Msg {
     /// Viewer -> host: apply Windows display scaling (DPI) in percent.
     /// This is the same per-monitor setting as Settings > Display > Scale.
     DisplayScale { percent: u16 },
+    VirtualDisplayScale { id: String, percent: u16 },
     /// Host -> viewer: a one-line status message worth showing to the user.
     Notice { message: String },
     /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
@@ -786,6 +787,7 @@ impl Msg {
             Msg::CursorMode { .. } => 89,
             Msg::DisplayScale { .. } => 90,
             Msg::Notice { .. } => 91,
+            Msg::VirtualDisplayScale { .. } => 92,
             Msg::SetPrivacyScreen { .. } => 85,
             Msg::PrivacyScreenState { .. } => 86,
             Msg::SetLockOnDisconnect { .. } => 87,
@@ -900,7 +902,7 @@ impl Msg {
             Msg::ClipOffer { seq, seen, format, bytes } => {
                 w.u32(*seq).u32(*seen).u8(*format).u32(*bytes);
             }
-            Msg::Monitors { list, current } => {
+            Msg::Monitors { list, current, virtual_scale } => {
                 let list = &list[..list.len().min(255)];
                 w.u8(*current).u8(list.len() as u8);
                 for m in list {
@@ -913,6 +915,9 @@ impl Msg {
                         .u8(m.is_virtual as u8)
                         .u8(m.kind)
                         .u8(m.slot);
+                }
+                if *virtual_scale {
+                    w.u8(1);
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -1001,6 +1006,9 @@ impl Msg {
             }
             Msg::DisplayScale { percent } => {
                 w.u16(*percent);
+            }
+            Msg::VirtualDisplayScale { id, percent } => {
+                w.str(id).u16(*percent);
             }
             Msg::Notice { message } => {
                 w.long_str(message);
@@ -1114,7 +1122,8 @@ impl Msg {
                     let (id, hz, is_virtual, kind, slot) = (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
                     list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot });
                 }
-                Msg::Monitors { list, current }
+                let virtual_scale = r.u8().ok() == Some(1);
+                Msg::Monitors { list, current, virtual_scale }
             }
             71 => Msg::SelectMonitor { index: r.u8()? },
             72 => {
@@ -1169,6 +1178,7 @@ impl Msg {
             89 => Msg::CursorMode { host: r.u8()? != 0 },
             90 => Msg::DisplayScale { percent: r.u16()? },
             91 => Msg::Notice { message: r.long_str()? },
+            92 => Msg::VirtualDisplayScale { id: r.str()?, percent: r.u16()? },
             85 => Msg::SetPrivacyScreen { on: r.u8()? != 0 },
             86 => {
                 let on = r.u8()? != 0;
@@ -1254,6 +1264,12 @@ mod tests {
     }
 
     #[test]
+    fn virtual_scaling_capability_is_optional_in_monitor_list() {
+        assert!(matches!(Msg::decode(&[70, 0, 0]).unwrap(), Msg::Monitors { virtual_scale: false, .. }));
+        assert!(matches!(Msg::decode(&[70, 0, 0, 1]).unwrap(), Msg::Monitors { virtual_scale: true, .. }));
+    }
+
+    #[test]
     fn messages_round_trip() {
         let all = [
             Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Quality::default(), vdisplay: VdisplayHello::default() },
@@ -1316,6 +1332,7 @@ mod tests {
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
+                virtual_scale: true,
                 list: vec![
                     MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
                     MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
@@ -1323,7 +1340,7 @@ mod tests {
                 ],
                 current: 1,
             },
-            Msg::Monitors { list: vec![], current: 0 },
+            Msg::Monitors { list: vec![], current: 0, virtual_scale: false },
             Msg::SelectMonitor { index: 7 },
             Msg::VirtualDisplayCreate { width: 2560, height: 1440, hz: 120, dpi_percent: 150, auto: true },
             Msg::VirtualDisplayClose { id: "uuid-1".into() },
@@ -1338,6 +1355,7 @@ mod tests {
             Msg::CursorMode { host: false },
             Msg::DisplayScale { percent: 125 },
             Msg::DisplayScale { percent: 200 },
+            Msg::VirtualDisplayScale { id: "uuid-1".into(), percent: 150 },
             Msg::Notice { message: "显示缩放已设置为 125%".into() },
             Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
             Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },

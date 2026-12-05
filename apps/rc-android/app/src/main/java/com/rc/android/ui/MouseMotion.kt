@@ -67,6 +67,7 @@ internal class MouseMotion(
 ) {
     private val buttons = HardwareMouseButtonTracker()
     private var remoteButtons = 0
+    val hasRemoteButtons: Boolean get() = remoteButtons != 0
 
     fun handle(
         action: Int,

@@ -56,6 +56,7 @@ object RcNative {
     external fun nativeSetPrimaryRelay(url: String)
     external fun nativeOnForeground()
     external fun nativeOnBackground()
+    external fun nativeSetTemporarilyAway(away: Boolean)
     external fun nativePasteCode(text: String): String
     external fun nativeConnect(
         idHex: String,
@@ -86,7 +87,7 @@ object RcNative {
     external fun nativeCloseVirtualDisplay(id: String)
     external fun nativeInstallVirtualDisplayDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
-    external fun nativeSetDisplayScale(percent: Int)
+    external fun nativeSetVirtualDisplayScale(percent: Int)
     external fun nativeSetCursorMode(host: Boolean)
     external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
     external fun nativeSetLockOnDisconnect(idHex: String, on: Boolean)

@@ -132,7 +132,7 @@ struct WindowJson<'a> {
 #[derive(Clone)]
 struct SessionViewState {
     quality: Quality,
-    display_scale: u16,
+    virtual_scale: Option<u16>,
     focus_window: Option<u64>,
     watch_windows: u8,
 }
@@ -215,6 +215,7 @@ pub type PeerCandidates = Arc<dyn Fn() -> (Vec<SocketAddr>, Vec<RelayUrl>, Vec<R
 pub struct ActiveSession {
     pub(crate) token: u64,
     pub(crate) generation: u64,
+    pub(crate) temporarily_away: bool,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     route_tx: mpsc::UnboundedSender<bool>,
     view_state: Arc<Mutex<SessionViewState>>,
@@ -265,7 +266,7 @@ impl ActiveSession {
                 yuv444: false,
                 auto_fps: true,
             },
-            display_scale: 0,
+            virtual_scale: None,
             focus_window: None,
             watch_windows: watch_windows.min(WIN_WATCH_FULL),
         }));
@@ -310,6 +311,7 @@ impl ActiveSession {
         Self {
             token,
             generation,
+            temporarily_away: false,
             ctrl_tx,
             route_tx,
             view_state,
@@ -360,7 +362,7 @@ impl ActiveSession {
             let mut st = self.view_state.lock().unwrap();
             match &msg {
                 Msg::Quality(q) => st.quality = q.clone(),
-                Msg::DisplayScale { percent } => st.display_scale = *percent,
+                Msg::VirtualDisplayScale { percent, .. } => st.virtual_scale = Some(*percent),
                 Msg::SelectMonitor { .. } => st.focus_window = None,
                 Msg::FocusWindow { hwnd } => {
                     st.focus_window = Some(*hwnd).filter(|&h| h != 0);
@@ -640,11 +642,6 @@ impl Peer {
                 .await;
         }
         let _ = send.write_all(&Msg::Audio((self.audio.build_cfg)()).encode()).await;
-        if vs.display_scale > 0 {
-            let _ = send
-                .write_all(&Msg::DisplayScale { percent: vs.display_scale }.encode())
-                .await;
-        }
         if let Some(hwnd) = vs.focus_window {
             let _ = send
                 .write_all(&Msg::FocusWindow { hwnd }.encode())
@@ -1118,6 +1115,8 @@ async fn run_session(
         &peer.away,
     );
     let mut host_security = HostSecurity::from_hello(&(peer.vdisplay.build_hello)());
+    let mut supports_virtual_scale = None;
+    let mut scale_display_id: Option<String> = None;
     let mut connected_notified = false;
     let mut fast_rtt = net_util::FastRtt::default();
     let mut last_fps: i32 = 0;
@@ -1156,6 +1155,17 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Outbound(Some(Msg::VirtualDisplayScale { percent, .. })) => {
+                if let Some(id) = &scale_display_id {
+                    let _ = tasks.out_tx.send(Msg::VirtualDisplayScale { id: id.clone(), percent });
+                } else if let Some(supported) = supports_virtual_scale {
+                    cb.on_notice(token, if supported {
+                        "请选择独立虚拟屏后调整缩放"
+                    } else {
+                        "Windows 被控端需要更新后才能调整虚拟屏缩放"
+                    });
+                }
+            }
             LoopEvent::Outbound(Some(msg)) => {
                 host_security.send(msg, &tasks.out_tx);
             }
@@ -1288,7 +1298,16 @@ async fn run_session(
                         cb.on_session_state(token, "connected", "");
                     }
                 }
-                Msg::Monitors { list, current } => {
+                Msg::Monitors { list, current, virtual_scale } => {
+                    supports_virtual_scale = Some(virtual_scale);
+                    scale_display_id = list.get(current as usize)
+                        .filter(|monitor| virtual_scale && monitor.is_virtual && !monitor.id.is_empty())
+                        .map(|monitor| monitor.id.clone());
+                    if let Some(id) = &scale_display_id
+                        && let Some(percent) = peer.view_state.lock().unwrap().virtual_scale
+                    {
+                        let _ = tasks.out_tx.send(Msg::VirtualDisplayScale { id: id.clone(), percent });
+                    }
                     (peer.vdisplay.on_monitors)(&list);
                     if let Some(cur) = list.get(current as usize)
                         && !cur.id.is_empty()
@@ -1485,6 +1504,8 @@ async fn run_session(
         peer.audio.runtime.request_reset();
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away);
         host_security.modern = None;
+        supports_virtual_scale = None;
+        scale_display_id = None;
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token, &mut host_security);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -1520,7 +1541,6 @@ fn flush_takeover_ctrl(
     let mut dropped_driver_install = false;
     let mut resync_audio = false;
     let mut resync_quality = false;
-    let mut resync_display_scale = false;
     let mut resync_watch = false;
     let mut resync_focus = false;
     let mut pending_select_monitor: Option<u8> = None;
@@ -1545,7 +1565,6 @@ fn flush_takeover_ctrl(
             }
             Msg::Audio(_) => resync_audio = true,
             Msg::Quality(_) => resync_quality = true,
-            Msg::DisplayScale { .. } => resync_display_scale = true,
             Msg::WatchWindows { .. } => resync_watch = true,
             Msg::FocusWindow { .. } => {
                 pending_select_monitor = None;
@@ -1556,7 +1575,7 @@ fn flush_takeover_ctrl(
                 pending_select_monitor = Some(index);
             }
             Msg::RequestKeyframe => resync_keyframe = true,
-            Msg::Throttle { .. } => {}
+            Msg::Throttle { .. } | Msg::VirtualDisplayScale { .. } => {}
             other => host_security.send(other, out_tx),
         }
     }
@@ -1574,9 +1593,6 @@ fn flush_takeover_ctrl(
     let vs = peer.view_state.lock().unwrap().clone();
     if resync_quality {
         let _ = out_tx.send(Msg::Quality(vs.quality));
-    }
-    if resync_display_scale {
-        let _ = out_tx.send(Msg::DisplayScale { percent: vs.display_scale });
     }
     if resync_watch {
         let _ = out_tx.send(Msg::WatchWindows { mode: vs.watch_windows });
@@ -1892,7 +1908,7 @@ mod tests {
             on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
-                display_scale: 0,
+                virtual_scale: None,
                 focus_window: None,
                 watch_windows: WIN_WATCH_FULL,
             })),
@@ -2107,7 +2123,7 @@ mod tests {
             on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality: quality.clone(),
-                display_scale: 125,
+                virtual_scale: Some(150),
                 focus_window: Some(42),
                 watch_windows: 1,
             })),

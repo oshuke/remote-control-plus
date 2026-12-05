@@ -22,8 +22,10 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
@@ -33,11 +35,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
@@ -71,7 +76,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DevicesOther
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -82,6 +86,7 @@ import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -96,12 +101,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
@@ -130,20 +136,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.HostCursor
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HINT_RDP
+import com.rc.android.model.HINT_UAC
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
@@ -211,6 +221,7 @@ internal fun FullscreenScreen(
     onMouseButton: (Int, Boolean) -> Unit,
     onRegisterHardwareMouseMapper: (HardwareMouseMapper?) -> Unit,
     onRegisterHardwarePointerSink: (HardwarePointerSink?) -> Unit,
+    onRegisterControlHitTest: (((Offset) -> Boolean)?) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
     onWheel: (Int, Boolean) -> Unit,
     onSendText: (String) -> Unit,
@@ -225,6 +236,7 @@ internal fun FullscreenScreen(
     onExternalKeyEvent: (KeyEvent) -> Boolean,
     onOpenSystemKeyFilterSettings: () -> Unit,
     externalMouseAvailable: Boolean,
+    nativeMouseActive: Boolean,
     initialInputBarOpen: Boolean = false,
 ) {
     val c = RcThemeColors.current
@@ -241,19 +253,24 @@ internal fun FullscreenScreen(
     val imeShown = WindowInsets.isImeVisible
     val imeTargetVisible = imeTargetBottomPx > 0 || (imeShown && imeBottomPx == 0)
 
-    val hasHardwareKeyboard = config.keyboard == Configuration.KEYBOARD_QWERTY &&
-        config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    val hasHardwareKeyboard = state.externalKeyboardAvailable
 
-    var lastCapsuleTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var capsuleDimmed by remember { mutableStateOf(false) }
+    var topControlsCollapsed by remember { mutableStateOf(false) }
     var inputBarOpen by remember { mutableStateOf(initialInputBarOpen) }
     var imeWanted by remember { mutableStateOf(false) }
     var pcKeyboardOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(hasHardwareKeyboard) {
+        if (hasHardwareKeyboard) {
+            imeWanted = false
+            pcKeyboardOpen = false
+        }
+    }
 
     /** Capsule keyboard button / 3-finger tap: open the bar (the user picks a keyboard on it), or close everything. */
     fun toggleKeyboard() {
         inputBarOpen = !inputBarOpen
         imeWanted = false
+        if (inputBarOpen && menuExpanded) onMenuExpandedChange(false)
     }
     var imeEverShownForBar by remember { mutableStateOf(false) }
     var keyBarBottomPx by remember { mutableIntStateOf(0) }
@@ -346,9 +363,8 @@ internal fun FullscreenScreen(
     }
 
     var videoContainerSize by remember { mutableStateOf(IntSize.Zero) }
-    // User-selected picture scale (100..200%) is the baseline; pinch adds on top.
     val baseScale = 1f
-    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var zoomScale by remember { mutableFloatStateOf(baseScale) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
 
@@ -424,17 +440,6 @@ internal fun FullscreenScreen(
     // re-frame the view or move the cursor back to the window's centre. Reset per window/monitor.
     // (A plain state, not keyed, so gesture handlers that outlive a window switch still see it.)
     var userAdjustedViewport by remember { mutableStateOf(false) }
-    LaunchedEffect(baseScale) {
-        zoomScale = baseScale
-        panX = 0f
-        panY = 0f
-        userAdjustedViewport = false
-    }
-    LaunchedEffect(state.touchMode) {
-        // Re-seed from the real Windows pointer after switching modes, then
-        // let the viewer own the next movement. Never snap back mid-gesture.
-        localCursorMoved = false
-    }
     LaunchedEffect(state.activeWindow?.hwnd, state.currentMonitorIndex) {
         userAdjustedViewport = false
     }
@@ -544,29 +549,15 @@ internal fun FullscreenScreen(
         if (pcKeyboardOpen) pcKeyboardOpen = false else inputBarOpen = false
     }
 
-    LaunchedEffect(lastCapsuleTouchMs, menuExpanded, inputBarOpen) {
-        if (menuExpanded || inputBarOpen) {
-            capsuleDimmed = false
-        } else {
-            // Wake only for a fresh capsule tap; closing the menu by tapping outside keeps it away.
-            if (System.currentTimeMillis() - lastCapsuleTouchMs < 400L) capsuleDimmed = false
+    LaunchedEffect(menuExpanded, inputBarOpen, topControlsCollapsed) {
+        if (menuExpanded) {
+            topControlsCollapsed = true
+        } else if (!inputBarOpen && !topControlsCollapsed) {
             delay(2_400L)
-            capsuleDimmed = true
+            topControlsCollapsed = true
         }
     }
-
-    val capsuleAlpha by animateFloatAsState(
-        targetValue = if (capsuleDimmed && !menuExpanded && !inputBarOpen) 0.34f else 1f,
-        animationSpec = tween(260),
-        label = "capsuleAlpha",
-    )
-    // Idle capsule stays small; touching it (or having its menu / key bar open) grows it a bit.
-    val capsuleGrow by animateFloatAsState(
-        targetValue = if (!capsuleDimmed || menuExpanded || inputBarOpen) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-        label = "capsuleGrow",
-    )
-    fun grow(small: Float, big: Float) = small + (big - small) * capsuleGrow
+    val showCollapsedControls = topControlsCollapsed && !menuExpanded && !inputBarOpen
 
     // Move the picture so the spot being typed into stays between the key bar (under the
     // capsule at the top) and the phone keyboard (at the bottom).
@@ -588,9 +579,9 @@ internal fun FullscreenScreen(
                 0f
             } else {
                 val focusNormX =
-                    if (touchGestureMode(state.touchMode) == TouchMode.Direct) lastTapNormX else cursorNormX
+                    if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX
                 val focusNormY =
-                    if (touchGestureMode(state.touchMode) == TouchMode.Direct) lastTapNormY else cursorNormY
+                    if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY
                 val ch = videoContainerSize.height.toFloat()
                 val curScreen = mapStreamToScreen(
                     nx = focusNormX,
@@ -621,14 +612,21 @@ internal fun FullscreenScreen(
     )
 
     val currentState by rememberUpdatedState(state)
-    // Only a show/hide change recomposes; the position is read at placement / draw time.
-    val hostCursorVisible by remember(hostCursor) { derivedStateOf { hostCursor.value.visible } }
     val currentMenuExpanded by rememberUpdatedState(menuExpanded)
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
     val currentOnMouseMove by rememberUpdatedState(onMouseMove)
     val currentOnMouseButton by rememberUpdatedState(onMouseButton)
     val currentOnPen by rememberUpdatedState(onPen)
     val currentOnWheel by rememberUpdatedState(onWheel)
+    var capsuleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var keyBarCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun LayoutCoordinates?.containsScreenPoint(point: Offset): Boolean {
+        val coordinates = this?.takeIf { it.isAttached } ?: return false
+        val local = coordinates.screenToLocal(point)
+        return local.x >= 0f && local.x < coordinates.size.width &&
+            local.y >= 0f && local.y < coordinates.size.height
+    }
 
     // IMPORTANT: Always compute panY + imeLiftY inside a function reading Compose MutableState/State
     // directly rather than capturing a stale local `val` into `pointerInput` closures!
@@ -694,7 +692,10 @@ internal fun FullscreenScreen(
 
     val currentHardwareMouseMapper by rememberUpdatedState<HardwareMouseMapper> { screenX, screenY, clampToStream ->
         videoCoordinates?.takeIf { it.isAttached }?.let { coordinates ->
-            liveMapToStream(coordinates.screenToLocal(Offset(screenX, screenY)), clampToStream)
+            liveMapToStream(coordinates.screenToLocal(Offset(screenX, screenY)), clampToStream)?.also { (nx, ny) ->
+                cursorNormX = nx
+                cursorNormY = ny
+            }
         }
     }
     val currentHardwarePointerSink by rememberUpdatedState(HardwarePointerSink { dx, dy ->
@@ -718,19 +719,22 @@ internal fun FullscreenScreen(
     DisposableEffect(Unit) {
         onRegisterHardwareMouseMapper { x, y, clampToStream -> currentHardwareMouseMapper(x, y, clampToStream) }
         onRegisterHardwarePointerSink { dx, dy -> currentHardwarePointerSink.moveBy(dx, dy) }
+        onRegisterControlHitTest { point ->
+            currentMenuExpanded ||
+                (inputBarOpen && keyBarCoordinates.containsScreenPoint(point)) ||
+                capsuleCoordinates.containsScreenPoint(point)
+        }
         onDispose {
             onRegisterHardwareMouseMapper(null)
             onRegisterHardwarePointerSink(null)
+            onRegisterControlHitTest(null)
         }
     }
 
-    if (!externalMouseAvailable) {
+    if (!externalMouseAvailable || state.externalTouchpadAvailable) {
         val reportedCursor = hostCursor.value
         LaunchedEffect(reportedCursor.visible, reportedCursor.normX, reportedCursor.normY) {
             if (reportedCursor.visible) {
-                if (shouldFollowHostCursor(currentState.touchMode)) {
-                    localCursorMoved = false
-                }
                 if (!localCursorMoved) {
                     cursorNormX = reportedCursor.normX
                     cursorNormY = reportedCursor.normY
@@ -852,6 +856,8 @@ internal fun FullscreenScreen(
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(density) { 6.dp.toPx() }
         var pendingTapJob: Job? = null
+        val directTapHistory = DirectTapHistory()
+        var directTapJob: Job? = null
 
         lateinit var trackpadCtrl: TrackpadGestureController
         trackpadCtrl = TrackpadGestureController(
@@ -918,12 +924,16 @@ internal fun FullscreenScreen(
         try {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false)
+                if (firstDown.type == PointerType.Mouse) return@awaitEachGesture
                 firstDown.consume()
-                // Touching the picture puts the capsule away at once (small + faded).
-                capsuleDimmed = true
+                directTapJob?.cancel()
+                val useDirect = allowDirectMultiTouch && currentState.touchMode == TouchMode.Direct
+                if (!useDirect) directTapHistory.flush()
+                topControlsCollapsed = true
                 userAdjustedViewport = true
 
                 if (currentMenuExpanded) {
+                    directTapHistory.pending = null
                     trackpadCtrl.cancelPendingTap()
                     currentOnMenuExpandedChange(false)
                     do {
@@ -935,6 +945,7 @@ internal fun FullscreenScreen(
 
                 // 1. Hardware Stylus / Pen path (PT_PEN with pressure in BOTH modes)
                 if (allowDirectMultiTouch && (firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser)) {
+                    directTapHistory.flush()
                     trackpadCtrl.flushPendingTap()
                     val flags = if (firstDown.type == PointerType.Eraser) 2 else 0
                     liveMapToStream(firstDown.position)?.let { (nx, ny) ->
@@ -970,9 +981,8 @@ internal fun FullscreenScreen(
 
                 // 2. Direct Touch Mode
                 //    1-finger tap = left-click, swipe = page scroll,
-                //    long-press then move = left-button drag, stationary long-press /
+                //    double-tap then move = left-button drag, long-press /
                 //    2-finger tap = right-click, 2-finger pinch/drag = zoom & pan.
-                val useDirect = allowDirectMultiTouch && touchGestureMode(currentState.touchMode) == TouchMode.Direct
 
                 if (useDirect) {
                     trackpadCtrl.flushPendingTap()
@@ -1007,6 +1017,7 @@ internal fun FullscreenScreen(
                         touchSlop = touchSlop,
                         pinchSlopPx = pinchSlopPx,
                         densityScale = density.density,
+                        tapHistory = directTapHistory,
                         callbacks = object : DirectCallbacks {
                             override fun onMouseTo(pos: Offset) = moveMouseTo(pos)
                             override fun sendMouseButton(button: Int, down: Boolean) {
@@ -1070,6 +1081,13 @@ internal fun FullscreenScreen(
                         edgeJob?.cancel()
                         edgeJob = null
                         directCtrl.onGestureFinally()
+                        if (directTapHistory.pending != null) {
+                            directTapJob = scope.launch {
+                                delay(DIRECT_DOUBLE_TAP_WINDOW_MS)
+                                if (!currentMenuExpanded) directTapHistory.flush()
+                                directTapHistory.pending = null
+                            }
+                        }
                     }
                     return@awaitEachGesture
                 }
@@ -1101,18 +1119,15 @@ internal fun FullscreenScreen(
             }
         } finally {
             trackpadCtrl.cancelPendingTap()
+            directTapJob?.cancel()
+            directTapHistory.pending = null
         }
     }
 
     @Composable
     fun CursorOverlay() {
-        if (externalMouseAvailable) return
-        val showLocalCursor = state.touchMode == TouchMode.Trackpad
-        val showCursor = when (state.touchMode) {
-            TouchMode.Peripheral -> hostCursorVisible
-            TouchMode.Trackpad -> showLocalCursor
-            TouchMode.Direct -> false
-        }
+        val showCursor = !nativeMouseActive && (!externalMouseAvailable || localCursorMoved) &&
+            (state.touchMode == TouchMode.Trackpad || state.externalTouchpadAvailable)
         val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
         if (!showCursor || !hasContainer) return
         val glyph = state.cursorGlyphs[state.currentCursorId]
@@ -1267,7 +1282,7 @@ internal fun FullscreenScreen(
                         onOpenCreate = onOpenCreateVirtualDisplay,
                     )
                 }
-            } else if (state.hintCode == HINT_RDP) {
+            } else if (state.hintCode == HINT_RDP || state.hintCode == HINT_UAC) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1275,7 +1290,7 @@ internal fun FullscreenScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = state.hintMessage.ifBlank { "对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复" },
+                        text = state.hintMessage,
                         color = Color(0xFFFFC865),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -1302,59 +1317,35 @@ internal fun FullscreenScreen(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                     ) {
-                        capsuleDimmed = true
+                        topControlsCollapsed = true
                         onMenuExpandedChange(false)
                     },
             )
         }
 
-        // Floating Liquid Glass Capsule positioned at TopCenter (clears Windows top-right - □ ×,
-        // top-left back/tabs, camera punch-hole even with hidden status bar, and edge-back gestures).
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .displayCutoutPadding()
-                .navigationBarsPadding()
-                .padding(top = 8.dp, start = 10.dp, end = 10.dp, bottom = 10.dp),
-        ) {
-            FloatingGlass(
-                cornerRadius = 999.dp,
-                darkOverlay = true,
-                elevation = 12.dp,
-                modifier = Modifier
-                    .alpha(capsuleAlpha),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .height(grow(36f, 42f).dp)
-                        .padding(horizontal = 4.dp),
-                ) {
-                    CapsuleItem(g = capsuleGrow, contentDescription = s.back, onClick = {
-                        lastCapsuleTouchMs = System.currentTimeMillis()
+        AnchoredFloatingControls(
+            collapsed = showCollapsedControls,
+            menuExpanded = menuExpanded,
+            label = s.fsMenu,
+            onPositioned = { capsuleCoordinates = it },
+            onToggleMenu = {
+                if (menuExpanded) topControlsCollapsed = true
+                onMenuExpandedChange(!menuExpanded)
+            },
+            actions = {
+                    CapsuleItem(contentDescription = s.back, onClick = {
                         onReturnToHub()
                     }) {
-                        BackArrowIcon(tint = Color.White, size = grow(18f, 20f).dp, strokeWidth = 1.9.dp)
+                        BackArrowIcon(tint = Color.White, size = 20.dp, strokeWidth = 1.9.dp)
                     }
 
                     CapsuleDivider()
 
                     val controlMode = state.touchMode
-                    // Direct and Peripheral share the same touch gestures. Show
-                    // one merged Direct entry instead of exposing Peripheral as
-                    // a separate mode.
-                    val displayMode = if (controlMode == TouchMode.Peripheral) {
-                        TouchMode.Direct
-                    } else {
-                        controlMode
-                    }
                     CapsuleItem(
-                        g = capsuleGrow,
                         contentDescription = s.fsSwitchMode,
                         horizontalPadding = 11.dp,
                         onClick = {
-                            lastCapsuleTouchMs = System.currentTimeMillis()
                             val next = nextTouchMode(controlMode)
                             onSetTouchMode(next)
                             onShowToast(
@@ -1373,13 +1364,6 @@ internal fun FullscreenScreen(
                                             "直触：单指滑动滚动页面，点击选择，长按打开右键菜单"
                                         }
                                     }
-                                    TouchMode.Peripheral -> {
-                                        if (s.isEn) {
-                                            "Peripheral: mouse, wheel and keyboard drive the PC directly; the touch screen still taps and drags"
-                                        } else {
-                                            "外设：鼠标、滚轮和键盘直接控制电脑，屏幕仍可点按和拖动"
-                                        }
-                                    }
                                 },
                             )
                         },
@@ -1389,23 +1373,21 @@ internal fun FullscreenScreen(
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Icon(
-                                imageVector = when (displayMode) {
+                                imageVector = when (controlMode) {
                                     TouchMode.Trackpad -> Icons.Rounded.Mouse
                                     TouchMode.Direct -> Icons.Rounded.TouchApp
-                                    TouchMode.Peripheral -> Icons.Rounded.DevicesOther
                                 },
                                 contentDescription = null,
                                 tint = Color.White,
-                                modifier = Modifier.size(grow(15f, 18f).dp),
+                                modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = when (displayMode) {
+                                text = when (controlMode) {
                                     TouchMode.Trackpad -> s.fsTrackpad
                                     TouchMode.Direct -> s.fsDirectTouch
-                                    TouchMode.Peripheral -> s.fsPeripheral
                                 },
                                 color = Color.White,
-                                fontSize = grow(12.5f, 13.5f).sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 softWrap = false,
@@ -1422,7 +1404,6 @@ internal fun FullscreenScreen(
                                 .background(RcInk.accent)
                                 .semantics { contentDescription = if (s.isEn) "Reset zoom" else "恢复全屏" }
                                 .liquidPress(pressedScale = 0.9f) {
-                                    lastCapsuleTouchMs = System.currentTimeMillis()
                                     userAdjustedViewport = true
                                     zoomScale = baseScale
                                     panX = 0f
@@ -1434,7 +1415,7 @@ internal fun FullscreenScreen(
                             Text(
                                 text = String.format(java.util.Locale.US, "%.1f×", zoomScale),
                                 color = RcInk.onAccent,
-                                fontSize = grow(11.5f, 12.5f).sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false,
@@ -1444,50 +1425,19 @@ internal fun FullscreenScreen(
 
                     CapsuleDivider()
 
-                    CapsuleItem(g = capsuleGrow, contentDescription = s.fsKeyboard, active = inputBarOpen, onClick = {
-                        lastCapsuleTouchMs = System.currentTimeMillis()
-                        toggleKeyboard()
-                    }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Keyboard,
-                            contentDescription = null,
-                            tint = if (inputBarOpen) RcInk.onAccent else Color.White,
-                            modifier = Modifier.size(grow(17f, 20f).dp),
-                        )
+                    if (!hasHardwareKeyboard) {
+                        CapsuleItem(contentDescription = s.fsKeyboard, active = inputBarOpen, onClick = ::toggleKeyboard) {
+                            Icon(
+                                imageVector = Icons.Rounded.Keyboard,
+                                contentDescription = null,
+                                tint = if (inputBarOpen) RcInk.onAccent else Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
 
-                    CapsuleItem(g = capsuleGrow, contentDescription = s.fsMenu, active = menuExpanded, neutralActive = true, onClick = {
-                        lastCapsuleTouchMs = System.currentTimeMillis()
-                        onMenuExpandedChange(!menuExpanded)
-                    }) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreHoriz,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(grow(17f, 20f).dp),
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Clean Floating Quality Popover (live stats + quality presets only)
-            AnimatedVisibility(
-                visible = menuExpanded,
-                enter = fadeIn(tween(150)) + scaleIn(
-                    initialScale = 0.92f,
-                    transformOrigin = TransformOrigin(0.5f, 0f),
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMedium,
-                    ),
-                ),
-                exit = fadeOut(tween(120)) + scaleOut(
-                    targetScale = 0.94f,
-                    transformOrigin = TransformOrigin(0.5f, 0f),
-                ),
-            ) {
+            },
+            panel = { maxPopoverWidth, maxPopoverHeight ->
                 val stats = liveStats.value
                 val curMonObj = state.monitors.getOrNull(state.currentMonitorIndex)
                 val curMon = if (curMonObj != null) {
@@ -1511,17 +1461,14 @@ internal fun FullscreenScreen(
                 val showRouteOption = state.ownRelayCount > 0 || state.activeDevice?.hasSelfHostedRelay == true
                 val cfg = LocalConfiguration.current
                 val compactPopover = cfg.screenHeightDp < 480
-                val maxPopoverH = (cfg.screenHeightDp.dp - 76.dp).coerceAtLeast(160.dp)
-                val maxPopoverW = (cfg.screenWidthDp.dp - 24.dp).coerceAtLeast(220.dp)
-
                 FloatingGlass(
                     cornerRadius = 20.dp,
                     darkOverlay = true,
                     elevation = 20.dp,
                     modifier = Modifier
-                        .widthIn(max = maxPopoverW)
+                        .widthIn(max = maxPopoverWidth)
                         .width(304.dp)
-                        .heightIn(max = maxPopoverH),
+                        .heightIn(max = maxPopoverHeight),
                 ) {
                     Column(
                         modifier = Modifier
@@ -1649,6 +1596,9 @@ internal fun FullscreenScreen(
                         QualitySettingsSection(
                             quality = state.quality,
                             onUpdateQuality = onUpdateQuality,
+                            canScaleVirtualDisplay = state.monitors
+                                .getOrNull(state.currentMonitorIndex)
+                                ?.isVirtual == true,
                             showRouteOption = showRouteOption,
                             routeHint = if (pathLabel.isNotEmpty()) {
                                 if (s.isEn) "Current: $pathLabel" else "当前：$pathLabel"
@@ -1679,8 +1629,8 @@ internal fun FullscreenScreen(
                         )
                     }
                 }
-            }
-        }
+            },
+        )
 
         // Ultra-clean Left-Thumb Pan Joystick (both Direct and Trackpad modes, when zoomed in):
         // Moves the zoomed viewport smoothly. In Trackpad mode it also keeps the mouse cursor
@@ -1758,9 +1708,7 @@ internal fun FullscreenScreen(
         // Hollow Concentric Scroll Wheel (Click-Wheel style) anchored at Bottom-Right in both modes:
         // Tap = 1 scroll step, hold = steady constant-speed continuous scroll (up/down/left/right).
         AnimatedVisibility(
-            visible = !menuExpanded &&
-                !externalMouseAvailable &&
-                virtualWheelVisible(currentState.touchMode),
+            visible = !menuExpanded && !externalMouseAvailable,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(
@@ -1780,7 +1728,7 @@ internal fun FullscreenScreen(
                 onScrollStart = {
                     // In direct touch mode, align the remote cursor with the last tapped pane
                     // so Windows routes wheel events to that exact scrollable region.
-                    if (touchGestureMode(currentState.touchMode) == TouchMode.Direct) {
+                    if (currentState.touchMode == TouchMode.Direct) {
                         currentOnMouseMove(lastTapNormX, lastTapNormY)
                     }
                 },
@@ -1793,7 +1741,7 @@ internal fun FullscreenScreen(
         // Shortcut + visible draft bar just under the capsule; the PC keyboard unfolds from it.
         // Neither touches the bottom of the screen, so they never fight the phone keyboard for space.
         val screenHDp = config.screenHeightDp.toFloat()
-        val capsuleBottomDp = 8f + grow(38f, 42f) + 6f
+        val capsuleBottomDp = 56.dp
         val compactKeys = screenHDp < 480f
         AnimatedVisibility(
             visible = inputBarOpen && !menuExpanded,
@@ -1802,8 +1750,7 @@ internal fun FullscreenScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .displayCutoutPadding()
-                .padding(top = capsuleBottomDp.dp, start = 8.dp, end = 8.dp)
-                .onGloballyPositioned { keyBarBottomPx = it.boundsInRoot().bottom.roundToInt() },
+                .padding(top = capsuleBottomDp, start = 8.dp, end = 8.dp),
         ) {
             RemoteKeyBar(
                 compact = compactKeys,
@@ -1842,7 +1789,182 @@ internal fun FullscreenScreen(
                     pcKeyboardOpen = !pcKeyboardOpen
                     if (pcKeyboardOpen) imeWanted = false
                 },
+                modifier = Modifier.onGloballyPositioned {
+                    keyBarCoordinates = it
+                    keyBarBottomPx = it.boundsInRoot().bottom.roundToInt()
+                },
             )
+        }
+    }
+}
+
+@Composable
+private fun AnchoredFloatingControls(
+    collapsed: Boolean,
+    menuExpanded: Boolean,
+    label: String,
+    onPositioned: (LayoutCoordinates) -> Unit,
+    onToggleMenu: () -> Unit,
+    actions: @Composable () -> Unit,
+    panel: @Composable (maxWidth: Dp, maxHeight: Dp) -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val hovered by interaction.collectIsHoveredAsState()
+    val haptics = LocalHapticFeedback.current
+    var dragging by remember { mutableStateOf(false) }
+    var dimmed by remember { mutableStateOf(false) }
+    var horizontalFraction by rememberSaveable { mutableFloatStateOf(1f) }
+    var verticalFraction by rememberSaveable { mutableFloatStateOf(0.5f) }
+    val inUse = pressed || hovered || dragging
+    LaunchedEffect(collapsed, inUse) {
+        dimmed = false
+        if (collapsed && !inUse) {
+            delay(3_000L)
+            dimmed = true
+        }
+    }
+    val opacity = animateFloatAsState(
+        targetValue = if (dimmed && collapsed) 0.28f else if (collapsed) 0.90f else 1f,
+        animationSpec = tween(if (dimmed) 240 else 100),
+        label = "floatingMenuOpacity",
+    )
+    val hitSize = 48.dp
+    BoxWithConstraints(
+        contentAlignment = AbsoluteAlignment.TopLeft,
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.navigationBars).union(WindowInsets.statusBars))
+            .padding(6.dp),
+    ) {
+        val density = LocalDensity.current
+        val readingDirection = LocalLayoutDirection.current
+        val travelWidth = (maxWidth - hitSize).coerceAtLeast(0.dp)
+        val travelHeight = (maxHeight - hitSize).coerceAtLeast(0.dp)
+        val travelX = with(density) { travelWidth.toPx() }
+        val travelY = with(density) { travelHeight.toPx() }
+        val anchorLeft = travelWidth * horizontalFraction
+        val anchorTop = travelHeight * verticalFraction
+        val anchor = with(density) { IntOffset(anchorLeft.roundToPx(), anchorTop.roundToPx()) }
+        val hitWidthPx = with(density) { hitSize.roundToPx() }
+        val expandLeft = horizontalFraction >= 0.5f
+        val revealEdge = if (expandLeft) AbsoluteAlignment.Right else AbsoluteAlignment.Left
+        val actionWidth = if (expandLeft) anchorLeft else travelWidth - anchorLeft
+        val gap = 4.dp
+        val above = (anchorTop - gap).coerceAtLeast(0.dp)
+        val below = (travelHeight - anchorTop - gap).coerceAtLeast(0.dp)
+        val openAbove = above > below
+        val panelEdge = with(density) {
+            if (openAbove) (anchorTop - gap).roundToPx() else (anchorTop + hitSize + gap).roundToPx()
+        }
+        val panelWidth = minOf(304.dp, maxWidth)
+        val panelLeft = (if (expandLeft) anchorLeft + hitSize - panelWidth else anchorLeft)
+            .coerceIn(0.dp, maxWidth - panelWidth)
+        val pivotX = ((anchorLeft + hitSize / 2 - panelLeft) / panelWidth.coerceAtLeast(1.dp))
+            .coerceIn(0f, 1f)
+        val panelPivot = TransformOrigin(pivotX, if (openAbove) 1f else 0f)
+        AnimatedVisibility(
+            visible = menuExpanded,
+            modifier = Modifier.align(Alignment { size, _, _ ->
+                val left = with(density) { panelLeft.roundToPx() }
+                IntOffset(left, if (openAbove) panelEdge - size.height else panelEdge)
+            }),
+            enter = fadeIn(tween(160, delayMillis = 70)) + scaleIn(
+                initialScale = 0.90f,
+                transformOrigin = panelPivot,
+                animationSpec = tween(200, delayMillis = 70, easing = FastOutSlowInEasing),
+            ),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.94f, transformOrigin = panelPivot),
+        ) {
+            panel(panelWidth, if (openAbove) above else below)
+        }
+
+        val dragInput = if (collapsed) {
+            Modifier.pointerInput(travelX, travelY) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        dragging = true
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    },
+                    onDragEnd = { dragging = false },
+                    onDragCancel = { dragging = false },
+                ) { _, delta ->
+                    if (travelX > 0f) horizontalFraction = (horizontalFraction + delta.x / travelX).coerceIn(0f, 1f)
+                    if (travelY > 0f) verticalFraction = (verticalFraction + delta.y / travelY).coerceIn(0f, 1f)
+                }
+            }
+        } else {
+            Modifier
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment { size, _, _ ->
+                    IntOffset(if (expandLeft) anchor.x + hitWidthPx - size.width else anchor.x, anchor.y)
+                })
+                .height(hitSize)
+                .onGloballyPositioned(onPositioned),
+            contentAlignment = Alignment.Center,
+        ) {
+            FloatingGlass(
+                modifier = Modifier
+                    .padding(4.dp)
+                    .graphicsLayer { alpha = opacity.value },
+                cornerRadius = 999.dp,
+                darkOverlay = true,
+                elevation = 8.dp,
+            ) {
+                CompositionLocalProvider(LocalLayoutDirection provides if (expandLeft) LayoutDirection.Rtl else LayoutDirection.Ltr) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.width(40.dp).height(40.dp))
+                        AnimatedVisibility(
+                            visible = !collapsed && actionWidth > 0.dp,
+                            enter = expandHorizontally(tween(200), expandFrom = revealEdge) +
+                                fadeIn(tween(160, delayMillis = 40)),
+                            exit = shrinkHorizontally(tween(180), shrinkTowards = revealEdge) + fadeOut(tween(100)),
+                        ) {
+                            CompositionLocalProvider(LocalLayoutDirection provides readingDirection) {
+                                Row(
+                                    modifier = Modifier.widthIn(max = actionWidth).horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) { actions() }
+                            }
+                        }
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .align(if (expandLeft) AbsoluteAlignment.CenterRight else AbsoluteAlignment.CenterLeft)
+                    .size(hitSize)
+                    .graphicsLayer { alpha = opacity.value }
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        role = Role.Button,
+                        onClickLabel = label,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleMenu()
+                        },
+                    )
+                    .then(dragInput),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(34.dp).background(
+                        if (menuExpanded) Color(0x29FFFFFF) else Color.Transparent,
+                        CircleShape,
+                    ),
+                ) {
+                    Icon(
+                        Icons.Rounded.MoreHoriz,
+                        contentDescription = label,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -2252,36 +2374,30 @@ private fun VirtualScrollWheel(
 
 /**
  * One tappable slot on the fullscreen capsule. `g` (0 idle → 1 touched) grows it slightly.
- * `active` gives it a soft accent tint (or a neutral one for the `⋯` menu).
+ * `active` gives it a soft accent tint.
  */
 @Composable
 private fun CapsuleItem(
-    g: Float,
     contentDescription: String,
     active: Boolean = false,
-    neutralActive: Boolean = false,
     horizontalPadding: Dp = 10.dp,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
     val bg by animateColorAsState(
-        targetValue = when {
-            !active -> Color.Transparent
-            neutralActive -> Color(0x29FFFFFF)
-            else -> RcInk.accent
-        },
+        targetValue = if (active) RcInk.accent else Color.Transparent,
         animationSpec = tween(160),
         label = "capsuleItemBg",
     )
     Box(
         modifier = Modifier
-            .height((30f + 4f * g).dp)
-            .widthIn(min = (32f + 6f * g).dp)
+            .height(34.dp)
+            .widthIn(min = 38.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
             .semantics { this.contentDescription = contentDescription }
             .liquidPress(pressedScale = 0.9f, onClick = onClick)
-            .padding(horizontal = horizontalPadding * (0.9f + 0.1f * g)),
+            .padding(horizontal = horizontalPadding),
         contentAlignment = Alignment.Center,
     ) {
         content()

@@ -28,7 +28,6 @@ fun orientationPolicyForLayer(layer: AppLayer): ScreenOrientationPolicy = when (
 enum class TouchMode {
     Direct,
     Trackpad,
-    Peripheral,
 }
 
 enum class ThemeMode(val prefValue: String) {
@@ -131,6 +130,7 @@ const val VDRIVER_INSTALLED = 2
 const val VDRIVER_FAILED = 3
 
 const val HINT_NO_DISPLAY = 1
+const val HINT_UAC = 2
 const val HINT_LOCKED = 3
 const val HINT_RDP = 4
 const val MAX_VIRTUAL_DISPLAYS = 4
@@ -240,7 +240,7 @@ data class QualityPrefs(
     val relayOnly: Boolean = false,
     /** 全屏界面常驻显示实时帧率与延迟角标 */
     val showStatsHud: Boolean = false,
-    /** 远程内容缩放（100 / 125 / 150 / 175 / 200），缩小远端渲染分辨率让文字变大，不放大视频画面 */
+    /** Windows 独立虚拟屏的 DPI 缩放百分比。 */
     val viewScalePercent: Int = 100,
 )
 
@@ -379,8 +379,11 @@ data class RcUiState(
     val devices: List<DeviceItem> = emptyList(),
     val deviceHomeSnapshots: Map<String, DeviceHomeSnapshot> = emptyMap(),
     val externalMouseAvailable: Boolean = false,
+    val externalTouchpadAvailable: Boolean = false,
+    val externalKeyboardAvailable: Boolean = false,
     val activeDevice: DeviceItem? = null,
     val sessionPhase: SessionPhase = SessionPhase.Idle,
+    val temporarilyAway: Boolean = false,
     val sessionMessage: String = "",
     val streamMeta: StreamMeta = StreamMeta(),
     val quality: QualityPrefs = QualityPrefs(),
@@ -434,6 +437,7 @@ data class RcUiState(
         layer = AppLayer.Devices,
         activeDevice = null,
         sessionPhase = SessionPhase.Idle,
+        temporarilyAway = false,
         sessionMessage = "",
         monitors = emptyList(),
         currentMonitorIndex = 0,

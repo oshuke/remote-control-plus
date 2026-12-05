@@ -1024,6 +1024,7 @@ fun RcSwitch(
 fun QualitySettingsSection(
     quality: QualityPrefs,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
+    canScaleVirtualDisplay: Boolean = true,
     showRouteOption: Boolean = false,
     routeHint: String = "",
     compact: Boolean = false,
@@ -1055,12 +1056,24 @@ fun QualitySettingsSection(
             onSelect = { v -> onUpdateQuality { it.copy(mbpsPreset = v) } },
         )
         QualitySegmentedRow(
-            title = "显示缩放",
+            title = if (RcL10n.current.isEn) "Virtual display scaling" else "虚拟屏缩放",
             options = QualityViewScalePresets,
             selectedValue = quality.viewScalePercent,
             compact = compact,
+            enabled = canScaleVirtualDisplay,
             onSelect = { v -> onUpdateQuality { it.copy(viewScalePercent = v) } },
         )
+        if (!canScaleVirtualDisplay) {
+            Text(
+                text = if (RcL10n.current.isEn) {
+                    "Enable the privacy screen to switch to its virtual display before changing scale. The physical display is not affected."
+                } else {
+                    "请先开启隐私屏切换到虚拟屏，再调整缩放。当前实体主屏不会被此设置修改。"
+                },
+                color = RcInk.secondary,
+                fontSize = 11.sp,
+            )
+        }
         if (showRouteOption) {
             Box(
                 modifier = Modifier
@@ -1125,6 +1138,7 @@ fun QualitySegmentedRow(
     options: List<Pair<Int, String>>,
     selectedValue: Int,
     compact: Boolean = false,
+    enabled: Boolean = true,
     onSelect: (Int) -> Unit,
 ) {
     val currentOnSelect by rememberUpdatedState(onSelect)
@@ -1176,6 +1190,7 @@ fun QualitySegmentedRow(
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
+                                    enabled = enabled,
                                 ) {
                                     if (!selected) {
                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)

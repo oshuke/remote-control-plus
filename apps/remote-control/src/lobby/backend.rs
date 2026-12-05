@@ -329,6 +329,7 @@ pub enum SessionState {
     Connected,
     /// Only a public relay left: the picture is paused.
     Paused,
+    Away,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -947,7 +948,12 @@ impl Backend {
         }
         {
             let mut s = self.sh.sessions.lock().unwrap();
-            if s.contains_key(&id) {
+            if let Some(entry) = s.get(&id) {
+                let pid = entry.child_pid;
+                drop(s);
+                if let Some(pid) = pid {
+                    crate::window::restore_for_process(pid);
+                }
                 return;
             }
             s.insert(
@@ -1176,21 +1182,6 @@ impl Backend {
         std::process::exit(0);
     }
 
-    pub fn prepare_for_self_update(&self) {
-        self.flush_undoables();
-        let is_remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote);
-        if is_remote {
-            // Ask the background service helper to close hosted sessions with
-            // `CLOSE_HANDOFF` so viewers automatically reconnect once the
-            // updated service comes back up.
-            if crate::pipe::call(node::PIPE, "prepare-update", Duration::from_secs(3)).is_err() {
-                let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
-            }
-        } else {
-            self.sh.stop_local_handoff();
-        }
-    }
-
     /// The window closes: sessions hosted here end with `code` (the
     /// service's go on). The service forgets the temporary devices now
     /// instead of when the snapshots stop coming.
@@ -1316,6 +1307,8 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     let out = child.stdout.take().expect("piped");
     let t = Instant::now();
     let mut ending: Option<Result<(), String>> = None;
+    let mut away = false;
+    let mut last_state = SessionState::Connecting;
     for line in std::io::BufReader::new(out).lines() {
         let Ok(line) = line else { break };
         let _ = writeln!(log_file, "{line}");
@@ -1326,6 +1319,14 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
             "waiting" => Some(SessionState::Waiting),
             "connected" | "resumed" => Some(SessionState::Connected),
             "paused" => Some(SessionState::Paused),
+            "away" => {
+                away = true;
+                Some(last_state)
+            }
+            "back" => {
+                away = false;
+                Some(last_state)
+            }
             "failed" => {
                 ending = Some(Err(text.to_string()));
                 None
@@ -1345,9 +1346,13 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
             _ => None,
         };
         if let Some(s) = state {
+            last_state = s;
             if let Some(e) = sh.sessions.lock().unwrap().get_mut(&id) {
-                e.state = s;
-                e.since = Instant::now();
+                let visible_state = if away { SessionState::Away } else { s };
+                if e.state != visible_state {
+                    e.state = visible_state;
+                    e.since = Instant::now();
+                }
             }
             sh.changed();
         }

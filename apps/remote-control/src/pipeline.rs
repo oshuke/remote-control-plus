@@ -86,6 +86,7 @@ pub struct PipeShared {
     pub monitors: crate::monitors::Selection,
     /// The desktop has no display (a laptop with its lid closed): nothing to capture.
     pub no_display: AtomicBool,
+    pub secure_video_ready: AtomicBool,
     pub privacy_screen_enabled: AtomicBool,
     /// The viewer draws the host cursor itself (Peripheral mode). While set,
     /// `cursor::watch` must report pointer moves even right after remote
@@ -122,6 +123,7 @@ impl Default for PipeShared {
             display: Mutex::new(RECT::default()),
             monitors: crate::monitors::Selection::default(),
             no_display: AtomicBool::new(false),
+            secure_video_ready: AtomicBool::new(false),
             privacy_screen_enabled: AtomicBool::new(false),
             want_host_cursor: AtomicBool::new(false),
             quality: Mutex::new(Quality::default()),
@@ -584,7 +586,9 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 SetThreadExecutionState(power_state);
             }
         }
-        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked) {
+        let result = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked);
+        sh.secure_video_ready.store(false, Ordering::Release);
+        match result {
             Ok(()) => last_err.clear(),
             Err(e) => {
                 cached_gpu = None;
@@ -1808,6 +1812,9 @@ fn stream(
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
         let f = tx.submit(hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
+        if e.key && desktop.is_some_and(|name| name.eq_ignore_ascii_case("Winlogon")) {
+            sh.secure_video_ready.store(true, Ordering::Release);
+        }
         if crate::trace::on() {
             // The encoder hands frames out in order, one in flight, so the
             // start time belongs to this frame unless it came late (rare).

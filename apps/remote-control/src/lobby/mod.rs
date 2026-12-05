@@ -8,6 +8,8 @@ mod qr;
 mod tray;
 mod ui;
 
+pub(crate) use tray::open_running;
+
 use std::path::PathBuf;
 
 use anyhow::Result;

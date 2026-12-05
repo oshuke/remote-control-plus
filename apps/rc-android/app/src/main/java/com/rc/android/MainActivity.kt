@@ -3,6 +3,8 @@ package com.rc.android
 import android.Manifest
 import android.content.pm.ActivityInfo
 import android.content.Intent
+import android.content.ActivityNotFoundException
+import android.net.Uri
 import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Build
@@ -105,7 +107,9 @@ import com.rc.android.ui.MouseMotion
 import com.rc.android.ui.MouseTextTarget
 import com.rc.android.ui.TEXT_POINTER_DURATION_MS
 import com.rc.android.ui.isHardwareMouseSource
+import com.rc.android.ui.isHardwareTouchpadSource
 import com.rc.android.ui.isPeripheralInputDevice
+import com.rc.android.ui.isPeripheralKeyboard
 import com.rc.android.ui.hardwareWheelDelta
 import com.rc.android.ui.HubScreen
 import com.rc.android.ui.QrScannerScreen
@@ -120,6 +124,9 @@ class MainActivity : FragmentActivity() {
     private val vm: RcViewModel by viewModels()
     private var hardwareMouseMapper: HardwareMouseMapper? = null
     private var hardwarePointerSink: HardwarePointerSink? = null
+    private var fullscreenControlHitTest: ((Offset) -> Boolean)? = null
+    private var localMouseGesture = false
+    private var nativeMouseActive by mutableStateOf(false)
     private var mouseTextTarget by mutableStateOf<MouseTextTarget?>(null)
     private val mouseMotion = MouseMotion(
         onMove = { x, y -> vm.sendMouseMove(x, y) },
@@ -230,8 +237,6 @@ class MainActivity : FragmentActivity() {
             val state by vm.ui.collectAsState()
             // Passed down as State and read only where shown, so 4 Hz updates skip this tree.
             val liveStats = vm.liveStats.collectAsState()
-            val updater = remember { vm.updater(this@MainActivity) }
-            val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
@@ -266,6 +271,9 @@ class MainActivity : FragmentActivity() {
                 applySystemBars(state.layer, isDark || qrScannerOpen)
                 if (state.layer != AppLayer.Fullscreen) {
                     mouseMotion.reset()
+                    localMouseGesture = false
+                    nativeMouseActive = false
+                    hardwareTouchpad.reset()
                     mouseTextTarget = null
                 }
                 if (state.layer != AppLayer.Fullscreen) {
@@ -398,18 +406,21 @@ class MainActivity : FragmentActivity() {
                                         ownRelays = state.ownRelays,
                                         onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
                                         networkCheck = state.networkCheck,
-                                        onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
+                                        onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, BuildConfig.VERSION_NAME) },
                                         onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
                                         privacyScreenEnabled = state.privacyScreenEnabled,
                                         onSetPrivacyScreenEnabled = { vm.setPrivacyScreenEnabled(it) },
                                         lockOnDisconnectEnabled = state.lockOnDisconnectEnabled,
                                         onSetLockOnDisconnectEnabled = { vm.setLockOnDisconnectEnabled(it) },
-                                        version = updater.currentVersion,
-                                        update = updatePhase,
-                                        onCheckUpdate = { updater.check() },
-                                        onUpdateNow = { updater.update() },
-                                        onRetryUpdate = { updater.retry() },
-                                        onInstall = { updater.install() },
+                                        version = BuildConfig.VERSION_NAME,
+                                        onCheckUpdate = {
+                                            val uri = Uri.parse("https://github.com/oshuke/remote-control-plus/releases/latest/download/remote-control-plus.apk")
+                                            try {
+                                                startActivity(Intent(Intent.ACTION_VIEW, uri))
+                                            } catch (_: ActivityNotFoundException) {
+                                                vm.showToast(if (strings.isEn) "No browser available" else "未找到可打开链接的浏览器")
+                                            }
+                                        },
                                         onBack = { settingsOpen = false },
                                     )
                                 }
@@ -484,6 +495,7 @@ class MainActivity : FragmentActivity() {
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onRegisterHardwareMouseMapper = { hardwareMouseMapper = it },
                                     onRegisterHardwarePointerSink = { hardwarePointerSink = it },
+                                    onRegisterControlHitTest = { fullscreenControlHitTest = it },
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
                                     onWheel = { d, h -> vm.sendWheel(d, h) },
                                     onExternalPointerEvent = { event -> handleFullscreenExternalMouse(event) },
@@ -493,6 +505,7 @@ class MainActivity : FragmentActivity() {
                                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                                     },
                                     externalMouseAvailable = state.externalMouseAvailable,
+                                    nativeMouseActive = nativeMouseActive,
                                     onSendText = { vm.sendText(it) },
                                     onSendKey = { scan, down -> vm.sendKey(scan, down) },
                                     onTapKey = { vm.tapKey(it) },
@@ -775,10 +788,9 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.cancelTemporaryLeave()
+        vm.expireTemporaryLeaveIfDue()
         // Also scans the LAN; computers waiting out a redial backoff are tried now.
         vm.onForeground(this)
-        vm.updater(this).onResume()
         inputManager.registerInputDeviceListener(peripheralDeviceListener, null)
         refreshPeripheralDevices()
         applySystemBars(vm.ui.value.layer, isEffectiveDark())
@@ -798,29 +810,18 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun refreshPeripheralDevices() {
-        val attached = inputManager.inputDeviceIds.any { id ->
-            val device = InputDevice.getDevice(id) ?: return@any false
-            isPeripheralInputDevice(
-                name = device.name,
-                sources = device.sources,
-                isVirtual = device.isVirtual,
-                deviceId = device.id,
-                hasAlphabeticKeys = device
-                    .hasKeys(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_SPACE)
-                    .all { it },
-            )
+        var mouse = false
+        var touchpad = false
+        var keyboard = false
+        for (id in inputManager.inputDeviceIds) {
+            val device = inputManager.getInputDevice(id) ?: continue
+            val hasAlphabeticKeys = device.hasKeys(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_SPACE).all { it }
+            if (!isPeripheralInputDevice(device.name, device.sources, device.isVirtual, id, hasAlphabeticKeys)) continue
+            mouse = mouse || isHardwareMouseSource(device.sources)
+            touchpad = touchpad || isHardwareTouchpadSource(device.sources)
+            keyboard = keyboard || isPeripheralKeyboard(device.name, device.sources, device.isVirtual, id, hasAlphabeticKeys)
         }
-        val mouseAttached = inputManager.inputDeviceIds.any { id ->
-            val device = InputDevice.getDevice(id) ?: return@any false
-            isPeripheralInputDevice(
-                name = device.name,
-                sources = device.sources,
-                isVirtual = device.isVirtual,
-                deviceId = device.id,
-                hasAlphabeticKeys = true,
-            ) && isHardwareMouseSource(device.sources)
-        }
-        vm.onExternalInputAvailabilityChanged(attached, mouseAttached)
+        vm.onExternalInputAvailabilityChanged(mouse, touchpad, keyboard)
     }
 
     override fun onStop() {
@@ -836,6 +837,8 @@ class MainActivity : FragmentActivity() {
             applySystemBars(vm.ui.value.layer, isEffectiveDark())
         } else {
             mouseMotion.reset()
+            localMouseGesture = false
+            hardwareTouchpad.reset()
             mouseTextTarget = null
             vm.releaseAllInput()
         }
@@ -843,6 +846,21 @@ class MainActivity : FragmentActivity() {
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (handleFullscreenExternalMouse(ev)) return true
+        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    handleHardwareTouchpad(ev)
+                    return true
+                }
+                MotionEvent.ACTION_SCROLL -> {
+                    val vertical = hardwareWheelDelta(ev.getAxisValue(MotionEvent.AXIS_VSCROLL))
+                    val horizontal = hardwareWheelDelta(ev.getAxisValue(MotionEvent.AXIS_HSCROLL))
+                    if (vertical != 0) vm.sendWheel(vertical)
+                    if (horizontal != 0) vm.sendWheel(horizontal, horizontal = true)
+                    return true
+                }
+            }
+        }
         return super.dispatchGenericMotionEvent(ev)
     }
 
@@ -852,7 +870,16 @@ class MainActivity : FragmentActivity() {
         ) return false
 
         val action = ev.actionMasked
+        if (action != MotionEvent.ACTION_HOVER_EXIT && action != MotionEvent.ACTION_CANCEL) nativeMouseActive = true
         val local = Offset(ev.rawX, ev.rawY)
+        if (action == MotionEvent.ACTION_DOWN) {
+            localMouseGesture = !mouseMotion.hasRemoteButtons && fullscreenControlHitTest?.invoke(local) == true
+        }
+        if (localMouseGesture) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) localMouseGesture = false
+            return false
+        }
+        if (!mouseMotion.hasRemoteButtons && fullscreenControlHitTest?.invoke(local) == true) return false
         val textTarget = mouseTextTarget
         if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_SCROLL ||
             (textTarget != null && (action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_MOVE) &&
@@ -900,38 +927,40 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) {
+            nativeMouseActive = false
+        }
         if (vm.ui.value.layer == AppLayer.Fullscreen &&
             ev.isFromSource(InputDevice.SOURCE_TOUCHPAD)
         ) {
-            val count = ev.pointerCount.coerceAtLeast(1)
-            var sx = 0f
-            var sy = 0f
-            var sampled = 0
-            for (i in 0 until count) {
-                if (ev.actionMasked == MotionEvent.ACTION_POINTER_UP && i == ev.actionIndex) continue
-                sx += ev.getX(i)
-                sy += ev.getY(i)
-                sampled++
-            }
-            if (sampled == 0) {
-                sx = ev.x
-                sy = ev.y
-                sampled = 1
-            }
-            hardwareTouchpad.handle(
-                action = ev.actionMasked,
-                pointerCount = sampled,
-                x = sx / sampled,
-                y = sy / sampled,
-                buttonState = ev.buttonState,
-                actionButton = ev.actionButton,
-                nowMs = SystemClock.uptimeMillis(),
-            )
-            if (ev.actionMasked == MotionEvent.ACTION_CANCEL) vm.releaseAllInput()
+            handleHardwareTouchpad(ev)
             return true
         }
         if (handleFullscreenExternalMouse(ev)) return true
         return super.dispatchTouchEvent(ev)
+    }
+
+    private fun handleHardwareTouchpad(ev: MotionEvent) {
+        nativeMouseActive = false
+        var totalX = 0f
+        var totalY = 0f
+        var sampled = 0
+        for (index in 0 until ev.pointerCount) {
+            if (ev.actionMasked == MotionEvent.ACTION_POINTER_UP && index == ev.actionIndex) continue
+            totalX += ev.getX(index)
+            totalY += ev.getY(index)
+            sampled++
+        }
+        hardwareTouchpad.handle(
+            action = ev.actionMasked,
+            pointerCount = sampled,
+            x = totalX / sampled.coerceAtLeast(1),
+            y = totalY / sampled.coerceAtLeast(1),
+            buttonState = ev.buttonState,
+            actionButton = ev.actionButton,
+            nowMs = ev.eventTime,
+        )
+        if (ev.actionMasked == MotionEvent.ACTION_CANCEL) vm.releaseAllInput()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

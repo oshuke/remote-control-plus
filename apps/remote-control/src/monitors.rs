@@ -31,7 +31,7 @@ use crate::{
     gpu::Gpu,
     log,
     proto::{MonitorDesc, Msg, VDISP_KIND_NONE},
-    vdisplay::{DisplayKind, VirtualDisplayInfo, VirtualDisplayManager},
+    vdisplay::{DisplayKind, VirtualDisplayManager},
 };
 
 /// How often the capture loop looks for added, removed or changed displays.
@@ -53,6 +53,7 @@ struct State {
     switch: bool,
     checked: Option<Instant>,
     vdisp: Option<VirtualDisplayManager>,
+    virtual_target_id: Option<String>,
 }
 
 struct Found {
@@ -250,6 +251,23 @@ fn choose(list: &[MonitorDesc], wanted_id: Option<&str>) -> Option<(usize, bool)
     (!list.is_empty()).then_some((i, wanted_id.is_some()))
 }
 
+pub(crate) fn startup_wanted_id(
+    privacy_target_id: Option<&str>,
+    remembered_id: &str,
+    list: &[MonitorDesc],
+) -> Option<String> {
+    privacy_target_id
+        .map(str::to_string)
+        .or_else(|| {
+            list.iter()
+                .find(|monitor| {
+                    !monitor.is_virtual
+                        && (monitor.id == remembered_id || monitor.name == remembered_id)
+                })
+                .map(|monitor| monitor.id.clone())
+        })
+}
+
 /// The error when the desktop has no display at all (see `PipeShared::no_display`).
 pub const NO_DISPLAY: &str = "no display attached to the desktop";
 
@@ -263,6 +281,47 @@ pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) 
     if trigger_switch {
         s.switch = true;
     }
+}
+
+pub fn set_virtual_target(sel: &Selection, id: Option<String>) {
+    sel.0.lock().unwrap().virtual_target_id = id;
+}
+
+fn mark_virtual_target(
+    list: &[MonitorDesc],
+    vdisp: Option<&VirtualDisplayManager>,
+    target_id: Option<&str>,
+) -> Vec<MonitorDesc> {
+    let Some(target_id) = target_id else { return list.to_vec() };
+    let Some(info) = vdisp.and_then(|manager| manager.list().into_iter().find(|item| item.id == target_id)) else {
+        return list.to_vec();
+    };
+    mark_virtual_target_info(list, target_id, &info.device_name, info.kind.to_wire(), info.slot)
+}
+
+fn mark_virtual_target_info(
+    list: &[MonitorDesc],
+    target_id: &str,
+    device_name: &str,
+    kind: u8,
+    slot: u8,
+) -> Vec<MonitorDesc> {
+    let mut marked = list.to_vec();
+    let index = marked.iter().position(|item| item.name.eq_ignore_ascii_case(device_name))
+        .or_else(|| marked.iter().position(|item| item.id == target_id))
+        // With the physical outputs disabled, Windows can rename the sole
+        // remaining virtual output to DISPLAY1. Its stable identity is still
+        // the active privacy target, so identify that one-output topology by
+        // session ownership rather than by the transient GDI name.
+        .or_else(|| (marked.len() == 1).then_some(0));
+    if let Some(item) = index.and_then(|index| marked.get_mut(index)) {
+        item.id = target_id.to_string();
+        item.name = device_name.to_string();
+        item.is_virtual = true;
+        item.kind = kind;
+        item.slot = slot;
+    }
+    marked
 }
 
 pub fn has_physical(sel: &Selection) -> bool {
@@ -283,6 +342,7 @@ pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
     }
     let list: Vec<MonitorDesc> = found.into_iter().map(|f| f.desc).collect();
     let mut s = sel.0.lock().unwrap();
+    let list = mark_virtual_target(&list, s.vdisp.as_ref(), s.virtual_target_id.as_deref());
     s.list = list.clone();
     s.checked = Some(Instant::now());
     list
@@ -301,6 +361,7 @@ pub fn refresh_after_change(sel: &Selection) -> Msg {
 
 fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
     let mut s = sel.0.lock().unwrap();
+    let list = mark_virtual_target(&list, s.vdisp.as_ref(), s.virtual_target_id.as_deref());
     let prev_id = s.list.get(s.current).map(|m| m.id.clone());
     let list_changed = s.list != list;
     s.list = list.clone();
@@ -324,6 +385,7 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
     Msg::Monitors {
         list,
         current: s.current as u8,
+        virtual_scale: true,
     }
 }
 
@@ -338,6 +400,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
     }
     let list: Vec<MonitorDesc> = found.iter().map(|f| f.desc.clone()).collect();
     let mut s = sel.0.lock().unwrap();
+    let list = mark_virtual_target(&list, s.vdisp.as_ref(), s.virtual_target_id.as_deref());
     let Some((i, gone)) = choose(&list, s.wanted_id.as_deref()) else {
         s.list.clear();
         s.current = 0;
@@ -407,9 +470,11 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
 /// The list for the viewer, with the streamed display index.
 pub fn message(sel: &Selection) -> Msg {
     let s = sel.0.lock().unwrap();
+    let list = mark_virtual_target(&s.list, s.vdisp.as_ref(), s.virtual_target_id.as_deref());
     Msg::Monitors {
-        list: s.list.clone(),
+        list,
         current: s.current as u8,
+        virtual_scale: true,
     }
 }
 
@@ -435,15 +500,9 @@ pub fn current_name(sel: &Selection) -> Option<String> {
     s.list.get(s.current).map(|m| m.name.clone())
 }
 
-/// The managed virtual display the viewer is currently streaming, if any.
-pub fn current_virtual(sel: &Selection) -> Option<VirtualDisplayInfo> {
-    let s = sel.0.lock().unwrap();
-    let current_id = s.list.get(s.current)?.id.as_str();
-    s.vdisp
-        .as_ref()?
-        .list()
-        .into_iter()
-        .find(|display| display.id == current_id)
+pub fn is_current_virtual(sel: &Selection, id: &str) -> bool {
+    let state = sel.0.lock().unwrap();
+    state.list.get(state.current).is_some_and(|monitor| monitor.is_virtual && monitor.id == id)
 }
 
 /// The viewer asked for display `index` (0-based) of the list it was sent.
@@ -501,7 +560,12 @@ pub fn should_reopen(sel: &Selection) -> bool {
         return true;
     }
     let s = sel.0.lock().unwrap();
-    let changed = found.len() != s.list.len() || found.iter().zip(&s.list).any(|(f, m)| f.desc != *m);
+    let marked = mark_virtual_target(
+        &found.iter().map(|f| f.desc.clone()).collect::<Vec<_>>(),
+        s.vdisp.as_ref(),
+        s.virtual_target_id.as_deref(),
+    );
+    let changed = marked.len() != s.list.len() || marked.iter().zip(&s.list).any(|(f, m)| f != m);
     if changed {
         log!("displays changed ({} now)", found.len());
     }
@@ -575,6 +639,25 @@ mod tests {
     }
 
     #[test]
+    fn startup_uses_privacy_target_or_remembered_physical_display() {
+        let list = [vmon("V1", "uuid-1", 1), mon("P1", 0, true)];
+        assert_eq!(startup_wanted_id(None, "uuid-1", &list), None);
+        assert_eq!(startup_wanted_id(None, "P1", &list).as_deref(), Some("P1"));
+        assert_eq!(startup_wanted_id(Some("uuid-1"), "P1", &list).as_deref(), Some("uuid-1"));
+    }
+
+    #[test]
+    fn privacy_single_output_display1_is_marked_virtual() {
+        let list = [mon(r"\\.\DISPLAY1", 0, true)];
+        let marked = mark_virtual_target_info(&list, "privacy-id", r"\\.\DISPLAY5", VDISP_KIND_TEMP, 1);
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].id, "privacy-id");
+        assert_eq!(marked[0].name, r"\\.\DISPLAY5");
+        assert!(marked[0].is_virtual);
+        assert_eq!(marked[0].slot, 1);
+    }
+
+    #[test]
     fn select_checks_the_index() {
         let sel = Selection::default();
         sel.0.lock().unwrap().list = vec![mon("A", 0, true), mon("B", 1920, false)];
@@ -598,7 +681,7 @@ mod tests {
         }
         // Closing V1 while staying on primary A must still request a capture reopen.
         let msg = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
-        assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
+        assert!(matches!(msg, Msg::Monitors { ref list, current: 0, .. } if list.len() == 1));
         assert!(switch_pending(&sel));
         assert!(should_reopen(&sel));
         assert_eq!(sel.0.lock().unwrap().wanted_id.as_deref(), Some("A"));
@@ -617,7 +700,7 @@ mod tests {
             s.switch = false;
         }
         let msg = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
-        assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
+        assert!(matches!(msg, Msg::Monitors { ref list, current: 0, .. } if list.len() == 1));
         assert!(switch_pending(&sel));
         assert_eq!(sel.0.lock().unwrap().wanted_id, None);
     }

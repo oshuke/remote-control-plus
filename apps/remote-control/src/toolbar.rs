@@ -429,6 +429,7 @@ enum MonAction {
     ToggleLockOnDisconnect,
     MoreSendSas,
     MoreTerminal,
+    MoreTemporarilyLeave,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2014,6 +2015,7 @@ enum ActionIconKind {
     PullWindow,
     SendSas,
     Terminal,
+    TemporarilyLeave,
 }
 
 enum MonElem {
@@ -2843,6 +2845,12 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, look: &Look, pal: &Pal) -> MonLayou
         Some("PowerShell"),
         MonAction::MoreTerminal,
     ));
+    items.push((
+        ActionIconKind::TemporarilyLeave,
+        tr("临时离开", "Leave temporarily"),
+        Some(tr("保留 3 分钟", "Keep for 3 min")),
+        MonAction::MoreTemporarilyLeave,
+    ));
 
     let mut need_w = if look.input { px(286) } else { px(236) };
     for (_, title, hint, _) in &items {
@@ -3307,6 +3315,9 @@ fn paint_mon_layout(
                         ln(&[(6.0, 7.0), (6.1, 7.0)]);
                         ln(&[(8.2, 7.0), (10.5, 7.0)]);
                     }
+                    ActionIconKind::TemporarilyLeave => {
+                        ln(&[(2.5, 7.0), (11.5, 7.0)]);
+                    }
                     ActionIconKind::Terminal => {
                         // Terminal >_ glyph.
                         ln(&[(1.5, 2.5), (12.5, 2.5), (12.5, 11.5), (1.5, 11.5), (1.5, 2.5)]);
@@ -3620,6 +3631,10 @@ fn run_mon_action(st: &mut State, action: MonAction) {
         MonAction::MoreTerminal => {
             st.more_menu = false;
             crate::term::open_for_session();
+        }
+        MonAction::MoreTemporarilyLeave => {
+            st.more_menu = false;
+            window::temporarily_leave();
         }
     }
 }

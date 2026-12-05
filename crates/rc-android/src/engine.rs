@@ -752,14 +752,15 @@ impl Engine {
         let _guard = self.rt.enter();
         let was_background = self.inner.bg_tx.send_replace(false);
         self.inner.background_gen.fetch_add(1, Ordering::SeqCst);
-        self.inner.audio_runtime.set_away(false);
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            if was_background {
+            if was_background && !s.temporarily_away {
                 // The picture goes on, starting with a key frame.
                 s.send(Msg::Throttle { fps: 0 });
                 s.send(Msg::RequestKeyframe);
             }
             s.check_relays();
+        } else {
+            self.inner.audio_runtime.set_away(false);
         }
         let inner = self.inner.clone();
         self.rt.spawn(async move {
@@ -813,6 +814,18 @@ impl Engine {
                     .on_session_state(token, "disconnected", "手机在后台超过 3 分钟，已断开连接");
             }
         });
+    }
+
+    pub fn set_temporarily_away(&self, away: bool) {
+        let mut session = self.inner.session.lock().unwrap();
+        let Some(session) = session.as_mut() else { return };
+        session.temporarily_away = away;
+        if away {
+            session.send(Msg::Throttle { fps: THROTTLE_AWAY });
+        } else if !self.inner.is_background() {
+            session.send(Msg::Throttle { fps: 0 });
+            session.send(Msg::RequestKeyframe);
+        }
     }
 
     pub fn paste_code(&self, text: &str) -> PasteResult {
@@ -1765,9 +1778,9 @@ impl Engine {
         }
     }
 
-    pub fn set_display_scale(&self, percent: u16) {
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::DisplayScale { percent: percent.clamp(100, 500) });
+    pub fn set_virtual_display_scale(&self, percent: u16) {
+        if let Some(session) = self.inner.session.lock().unwrap().as_ref() {
+            session.send(Msg::VirtualDisplayScale { id: String::new(), percent });
         }
     }
 

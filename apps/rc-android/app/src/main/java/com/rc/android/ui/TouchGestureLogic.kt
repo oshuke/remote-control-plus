@@ -4,6 +4,7 @@ import androidx.compose.ui.geometry.Offset
 import kotlin.math.abs
 
 internal const val GESTURE_LONG_PRESS_MS = 350L
+internal const val DIRECT_DOUBLE_TAP_WINDOW_MS = 300L
 internal const val TRACKPAD_DOUBLE_TAP_WINDOW_MS = 190L
 internal const val TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS = 260L
 internal const val TWO_FINGER_TAP_MAX_MS = 270L
@@ -420,12 +421,25 @@ internal interface DirectCallbacks {
     fun onToggleKeyboard()
 }
 
+internal class DirectTapHistory {
+    data class Tap(val position: Offset, val upMs: Long, val click: () -> Unit)
+
+    var pending: Tap? = null
+
+    fun flush() {
+        val tap = pending
+        pending = null
+        tap?.click?.invoke()
+    }
+}
+
 /**
  * Pure Direct Touch state machine on a physical desktop:
  * - 1-finger tap (lift < 350ms): left-click at finger position.
  * - 1-finger drag (move > touchSlop): scroll the window under the finger (wheel),
  *   matching how a finger scrolls a page on Windows touch screens.
- * - 1-finger long-press (350ms held still): right-click on lift; moving after the hold starts a left drag.
+ * - 1-finger long-press: right-click on lift.
+ * - Double tap and move on the second contact: left-button drag.
  * - 2-finger tap: right-click at midpoint.
  * - 2-finger parallel drag: natural scroll (vertical & horizontal), moving the cursor to the
  *   initial midpoint once on entry so Windows scrolls the pane under the fingers (works even when zoomed in).
@@ -437,9 +451,11 @@ internal class DirectGestureController(
     @Suppress("UNUSED_PARAMETER") pinchSlopPx: Float,
     private val callbacks: DirectCallbacks,
     private val densityScale: Float = 1f,
+    private val doubleTapMaxDistPx: Float = 44f * densityScale,
     private val longPressTimeoutMs: Long = GESTURE_LONG_PRESS_MS,
     private val twoFingerTapMaxMs: Long = TWO_FINGER_TAP_MAX_MS,
     private val threeFingerTapMaxMs: Long = THREE_FINGER_TAP_MAX_MS,
+    private val tapHistory: DirectTapHistory = DirectTapHistory(),
 ) {
     var mode: DirectGesture = DirectGesture.Done
         private set
@@ -454,6 +470,7 @@ internal class DirectGestureController(
     private var multiStartSpan = 0f
     private var prevCentroid: Offset? = null
     private var prevSpan = 0f
+    private var firstTap: DirectTapHistory.Tap? = null
     private val scrollEmitter = TwoFingerScrollEmitter(densityScale)
 
     fun longPressRemainingMs(nowMs: Long): Long? {
@@ -462,6 +479,15 @@ internal class DirectGestureController(
     }
 
     fun onFirstDown(pos: Offset, nowMs: Long) {
+        firstTap = tapHistory.pending?.takeIf { tap ->
+            nowMs - tap.upMs in 0L..DIRECT_DOUBLE_TAP_WINDOW_MS &&
+                (pos - tap.position).getDistance() <= doubleTapMaxDistPx
+        }
+        if (firstTap != null) {
+            tapHistory.pending = null
+        } else {
+            tapHistory.flush()
+        }
         startPos = pos
         downMs = nowMs
         lastScrollPos = pos
@@ -568,6 +594,17 @@ internal class DirectGestureController(
         when (mode) {
             DirectGesture.Pending -> {
                 if ((pos - startPos).getDistance() > touchSlop) {
+                    if (firstTap != null) {
+                        mode = DirectGesture.Dragging
+                        callbacks.onMouseTo(startPos)
+                        callbacks.sendMouseButton(0, true)
+                        leftButtonDown = true
+                        callbacks.onDragStarted(startPos)
+                        callbacks.onMouseTo(pos)
+                        callbacks.onDragMoved(pos)
+                        lastScrollPos = pos
+                        return false
+                    }
                     mode = DirectGesture.Scroll
                     callbacks.onMouseTo(startPos)
                     lastScrollPos = startPos
@@ -590,18 +627,7 @@ internal class DirectGestureController(
                     lastScrollPos = pos
                 }
             }
-            DirectGesture.Hold -> {
-                if ((pos - startPos).getDistance() > touchSlop) {
-                    mode = DirectGesture.Dragging
-                    callbacks.onMouseTo(startPos)
-                    callbacks.sendMouseButton(0, true)
-                    leftButtonDown = true
-                    callbacks.onDragStarted(startPos)
-                    callbacks.onMouseTo(pos)
-                    callbacks.onDragMoved(pos)
-                    lastScrollPos = pos
-                }
-            }
+            DirectGesture.Hold -> {}
             DirectGesture.Dragging -> {
                 if (pos != lastScrollPos) {
                     callbacks.onMouseTo(pos)
@@ -623,11 +649,21 @@ internal class DirectGestureController(
     private fun finishOnAllUp(upMs: Long) {
         when (mode) {
             DirectGesture.Pending -> {
-                callbacks.onRipple(startPos, isRight = false)
-                callbacks.onMouseTo(startPos)
-                callbacks.sendMouseButton(0, true)
-                callbacks.sendMouseButton(0, false)
-                callbacks.onReleaseModifiers()
+                val position = startPos
+                callbacks.onRipple(position, isRight = false)
+                val click = {
+                    callbacks.onMouseTo(position)
+                    callbacks.sendMouseButton(0, true)
+                    callbacks.sendMouseButton(0, false)
+                    callbacks.onReleaseModifiers()
+                }
+                val previous = firstTap
+                if (previous == null) {
+                    tapHistory.pending = DirectTapHistory.Tap(position, upMs, click)
+                } else {
+                    previous.click()
+                    click()
+                }
             }
             DirectGesture.Scroll -> {}
             DirectGesture.Hold -> {

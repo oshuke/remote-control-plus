@@ -2031,7 +2031,7 @@ fn session_uses_atomic_topology(kind: DisplayKind) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DpiApply {
+enum DpiApply {
     Unchanged,
     Applied,
     Failed,
@@ -2070,119 +2070,6 @@ pub(crate) fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent
         return true;
     }
     apply_monitor_dpi(adapter_luid, source_id, snap_dpi(target_percent)) != DpiApply::Failed
-}
-
-/// Applies Windows display scaling (DPI) to the active display whose GDI name
-/// is `device_name` (for example `\\.\DISPLAY1`). This is the same per-monitor
-/// setting exposed by Settings > Display > Scale; it changes how large Windows
-/// draws UI, not the video stream's pixel dimensions.
-pub(crate) fn set_display_dpi(device_name: &str, target_percent: u16) -> DpiApply {
-    if target_percent == 0 {
-        return DpiApply::Unchanged;
-    }
-    unsafe {
-        let flags = QDC_ONLY_ACTIVE_PATHS;
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
-            return DpiApply::Failed;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        if QueryDisplayConfig(
-            flags,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        ) != ERROR_SUCCESS
-        {
-            return DpiApply::Failed;
-        }
-        paths.truncate(path_count as usize);
-        for path in paths {
-            if source_device_name(&path).is_some_and(|name| name.eq_ignore_ascii_case(device_name)) {
-                return apply_monitor_dpi(
-                    path.sourceInfo.adapterId,
-                    path.sourceInfo.id,
-                    snap_dpi(target_percent),
-                );
-            }
-        }
-    }
-    DpiApply::Failed
-}
-
-/// Applies Windows display scaling to a specific display target. In a clone
-/// topology the physical and virtual outputs can share a GDI device name, so a
-/// name-only lookup would scale the wrong source. Target LUID + id identifies
-/// the exact active path the viewer is streaming.
-pub(crate) fn set_display_dpi_for_target(
-    adapter_luid: LUID,
-    target_id: u32,
-    target_percent: u16,
-) -> DpiApply {
-    if target_percent == 0 {
-        return DpiApply::Unchanged;
-    }
-    unsafe {
-        let flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
-            return DpiApply::Failed;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        if QueryDisplayConfig(
-            flags,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        ) != ERROR_SUCCESS
-        {
-            return DpiApply::Failed;
-        }
-        paths.truncate(path_count as usize);
-        let Some(path) = paths.iter().find(|path| {
-            path.targetInfo.adapterId.LowPart == adapter_luid.LowPart
-                && path.targetInfo.adapterId.HighPart == adapter_luid.HighPart
-                && path.targetInfo.id == target_id
-        }) else {
-            return DpiApply::Failed;
-        };
-        apply_monitor_dpi(
-            path.sourceInfo.adapterId,
-            path.sourceInfo.id,
-            snap_dpi(target_percent),
-        )
-    }
-}
-
-fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
-    unsafe {
-        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        if DisplayConfigGetDeviceInfo(&mut source.header) != ERROR_SUCCESS.0 as i32 {
-            return None;
-        }
-        let len = source
-            .viewGdiDeviceName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(source.viewGdiDeviceName.len());
-        Some(String::from_utf16_lossy(&source.viewGdiDeviceName[..len]))
-    }
 }
 
 fn compute_dpi_scale_rel(

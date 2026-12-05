@@ -11,9 +11,8 @@
 //!   displays are restored immediately.
 //! - Active turn-off by the controller restores physical displays directly (no lock).
 //! - Unexpected disconnect / drop waits `RECONNECT_GRACE` (12 s); if the same
-//!   controller does not reconnect in time, Windows is locked (`LockWorkStation`)
-//!   FIRST — and confirmed on the lock desktop — BEFORE physical displays are
-//!   re-enabled, so bystanders never see the unlocked desktop.
+//!   controller does not reconnect in time, physical displays are restored and
+//!   Windows is then locked (`LockWorkStation`).
 
 use std::{
     path::{Path, PathBuf},
@@ -31,20 +30,17 @@ use windows::Win32::{
     Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-        DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
         DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
         GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QDC_VIRTUAL_MODE_AWARE,
         QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
         SDC_TOPOLOGY_INTERNAL, SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
-        SDC_VIRTUAL_MODE_AWARE, SetDisplayConfig, DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX,
-        DISPLAYCONFIG_SCALING_IDENTITY,
+        SDC_VIRTUAL_MODE_AWARE, SetDisplayConfig,
     },
     Foundation::{ERROR_SUCCESS, LPARAM, LRESULT, LUID, POINTL, WPARAM},
     Graphics::Gdi::{
-        DEVMODEW, DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID,
-        DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
+        DEVMODEW, DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
         DISPLAYCONFIG_PATH_SOURCE_MODE_IDX_INVALID, DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
-        DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+        ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
     },
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -540,137 +536,6 @@ impl PrivacyController {
         Ok(target_id)
     }
 
-    /// Creates the session virtual display in mirror-only mode: the physical
-    /// desktop stays visible and usable, while the virtual output presents the
-    /// same desktop at the controller's resolution. Enabling privacy later
-    /// reuses this display and only hides the physical path.
-    pub fn start_mirror(
-        &self,
-        peer_id: &str,
-        peer_name: &str,
-        spec: VdisplaySpec,
-        session_id: u64,
-    ) -> Result<String> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        if let Some(active) = self.inner.state.lock().unwrap().as_mut() {
-            if active.owner_peer_id == peer_id {
-                if session_id >= active.owner_session_id {
-                    active.owner_session_id = session_id;
-                    self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-                }
-                return Ok(active.target_vdisp_id.clone());
-            }
-            bail!(
-                "{}",
-                tr("另一台设备正在使用虚拟屏", "A virtual display is already in use by another controller")
-            );
-        }
-        self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-
-        let Some(vd) = &self.inner.vdisplay else {
-            bail!(
-                "{}",
-                tr("当前模式不支持虚拟屏", "Virtual display manager is unavailable in this mode")
-            );
-        };
-        if vd.driver_state(true) != DriverState::Installed {
-            bail!(
-                "{}",
-                tr("对方尚未安装虚拟屏驱动", "The virtual display driver is not installed on the host")
-            );
-        }
-        let (w, h, hz) = vdisplay::validate_spec(spec.width, spec.height, spec.hz)?;
-        let (saved_paths, saved_modes) = query_active_config()?;
-        let previous_vdisps = vd.list();
-        let had_physical = saved_paths
-            .iter()
-            .any(|path| !path_is_virtual(path, &previous_vdisps));
-        if !had_physical {
-            bail!(
-                "{}",
-                tr("没有可复制的主显示器", "There is no physical display to mirror")
-            );
-        }
-        let icon_snap = desktop_icons::capture_now();
-        let auto_guard_pause = desktop_icons::pause_auto_guard();
-        // A service helper may create this from Winlogon. Attach the topology
-        // thread to the active input desktop before the virtual output and its
-        // clone group appear, so the display switch is not rejected on the lock
-        // screen.
-        let _ = crate::desktop::follow();
-        let info = match vd.add_remote(
-            peer_id,
-            peer_name,
-            DisplayKind::Session,
-            w,
-            h,
-            hz,
-            100,
-        ) {
-            Ok(info) => info,
-            Err(error) => {
-                drop(auto_guard_pause);
-                return Err(error);
-            }
-        };
-        let target_id = info.id.clone();
-        let created_vdisp_id = target_id.clone();
-        let source = match capture_virtual_mirror(&info) {
-            Some(source) => source,
-            None => {
-                let _ = restore_display_config(Some(&saved_paths), Some(&saved_modes));
-                let _ = vd.close_by_id_after_topology_restore(&created_vdisp_id);
-                drop(auto_guard_pause);
-                bail!(
-                    "{}",
-                    tr("无法读取新建虚拟屏的显示模式", "Could not read the new virtual display's mode")
-                );
-            }
-        };
-        if let Err(error) =
-            apply_primary_clone_with_virtual(&saved_paths, &saved_modes, &source)
-        {
-            let _ = restore_display_config(Some(&saved_paths), Some(&saved_modes));
-            let _ = vd.close_by_id_after_topology_restore(&created_vdisp_id);
-            drop(auto_guard_pause);
-            return Err(error);
-        }
-        let marker = RecoveryMarker {
-            version: 1,
-            had_physical: true,
-            created_vdisp_id: Some(created_vdisp_id.clone()),
-            paths_hex: structs_to_hex(&saved_paths),
-            modes_hex: structs_to_hex(&saved_modes),
-            icon_snap: icon_snap.clone(),
-        };
-        if let Ok(json) = serde_json::to_vec(&marker) {
-            let _ = crate::store::write_atomic(&self.inner.recovery_file, &json);
-        }
-        *self.inner.state.lock().unwrap() = Some(ActivePrivacy {
-            owner_peer_id: peer_id.to_string(),
-            owner_session_id: session_id,
-            enabled: false,
-            had_physical: true,
-            target_vdisp_id: target_id.clone(),
-            created_vdisp_id: Some(created_vdisp_id),
-            saved_paths,
-            saved_modes,
-            icon_snap,
-            auto_guard_pause: Some(auto_guard_pause),
-            input_blocker: None,
-            lock_failed: false,
-        });
-        log!(
-            "privacy: mirror-only session started (virtual={} {}, {}x{}@{}Hz)",
-            info.device_name,
-            target_id,
-            w,
-            h,
-            hz
-        );
-        Ok(target_id)
-    }
-
     /// Turns privacy screen OFF.
     /// - `lock_first = false`: active turn-off by controller (restores directly).
     /// - `lock_first = true`: disconnect grace expired / forced stop — locks Windows
@@ -678,7 +543,7 @@ impl PrivacyController {
     pub fn disable(&self, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-        self.disable_locked(None, lock_first, false).map(|_| ())
+        self.disable_locked(None, lock_first).map(|_| ())
     }
 
     /// Disables privacy only when `session_id` still owns it. Used by a session
@@ -687,21 +552,7 @@ impl PrivacyController {
     pub fn disable_for_session(&self, session_id: u64, lock_first: bool) -> Result<bool> {
         let _op = self.inner.op_lock.lock().unwrap();
         self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-        self.disable_locked(Some(session_id), lock_first, false)
-            .map(|result| result.0)
-    }
-
-    /// Turns the privacy screen off without ending the virtual session. The
-    /// physical monitor is restored, then kept in a clone group with the
-    /// session virtual output at the controller's resolution. Returns the
-    /// virtual display id when the mirrored topology was applied.
-    pub fn disable_for_session_to_mirror(
-        &self,
-        session_id: u64,
-    ) -> Result<(bool, Option<String>)> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-        self.disable_locked(Some(session_id), false, true)
+        self.disable_locked(Some(session_id), lock_first)
     }
 
     /// Grace-timer variant: re-checks the generation under the operation lock so
@@ -713,8 +564,7 @@ impl PrivacyController {
             return Ok(false);
         }
         self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-        self.disable_locked(Some(owner_session), lock_first, false)
-            .map(|result| result.0)
+        self.disable_locked(Some(owner_session), lock_first)
     }
 
     /// Takes the active privacy state only when it is still owned by
@@ -736,58 +586,21 @@ impl PrivacyController {
         &self,
         owner_session: Option<u64>,
         lock_first: bool,
-        keep_mirror: bool,
-    ) -> Result<(bool, Option<String>)> {
+    ) -> Result<bool> {
         let Some(mut active) = self.take_owned(owner_session) else {
-            return Ok((false, None));
+            return Ok(false);
         };
         let lock_first = lock_first && active.enabled;
         log!("privacy: disabling (lock_first={lock_first}, had_physical={})", active.had_physical);
 
-        // A SYSTEM helper can switch topology while the secure desktop is active, so
-        // it locks first and never exposes the desktop. An interactive user process
-        // cannot call SetDisplayConfig on Winlogon: locking first there would leave
-        // the physical panel dark for the whole lock screen, which users report as
-        // "both screens black". Restore first there, then lock immediately.
-        let lock_after_restore = lock_first && !self.inner.service;
-        if lock_first && !lock_after_restore {
-            let locked = lock_workstation_and_wait(self.inner.service);
-            if active.had_physical && !locked {
-                log!("privacy: could not confirm the workstation lock; retrying in the background");
-                active.lock_failed = true;
-                let owner = active.owner_session_id;
-                *self.inner.state.lock().unwrap() = Some(active);
-                self.schedule_lock_retry(owner);
-                bail!(
-                    "{}",
-                    tr(
-                        "未确认 Windows 已锁定，物理屏保持关闭",
-                        "Could not confirm the Windows lock; physical displays remain off",
-                    )
-                );
-            }
-            // In service mode (SYSTEM), attach this thread to the active input desktop
-            // (Winlogon) so SetDisplayConfig succeeds directly on the lock screen.
-            let _ = crate::desktop::follow();
-        }
+        // Restore the physical outputs before locking so the Windows lock screen
+        // has an active panel to render on. The service can switch the topology
+        // from the logged-in desktop too; locking first risks leaving the panel dark
+        // if Windows rejects the display change on Winlogon.
+        let lock_after_restore = lock_first;
 
         // Stop local physical input blocking before restoring displays.
         drop(active.input_blocker.take());
-
-        let mirror_source = if keep_mirror && active.had_physical {
-            // Capture the virtual target from the topology that is active right
-            // now. `saved_paths` was captured before privacy mode and therefore
-            // normally contains physical outputs only; looking for the virtual
-            // path there made every privacy-off request fall back to a full
-            // teardown instead of the requested mirror topology.
-            let vdisps = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
-            vdisps
-                .iter()
-                .find(|display| display.id == active.target_vdisp_id)
-                .and_then(capture_virtual_mirror)
-        } else {
-            None
-        };
 
         let mut restored = true;
         if active.had_physical {
@@ -815,42 +628,6 @@ impl PrivacyController {
         // output alive: removing it while the physical outputs are still off would
         // leave the host with no display at all.
         let defer_restore = !restored && active.had_physical;
-        if keep_mirror && !defer_restore {
-            let mirrored = if active.had_physical {
-                match &mirror_source {
-                    Some(source) => match apply_primary_clone_with_virtual(
-                        &active.saved_paths,
-                        &active.saved_modes,
-                        source,
-                    ) {
-                        Ok(()) => true,
-                        Err(error) => {
-                            log!("privacy: keeping a mirrored virtual desktop failed: {error:#}");
-                            false
-                        }
-                    },
-                    None => false,
-                }
-            } else {
-                // The host is headless; the same virtual output is already the
-                // only display, so there is nothing to clone.
-                true
-            };
-            if mirrored {
-                let target_id = active.target_vdisp_id.clone();
-                active.enabled = false;
-                active.lock_failed = false;
-                // Keep `auto_guard_pause`, `saved_paths`, `saved_modes` and the
-                // recovery marker: a later reconnect can re-enable privacy on the
-                // same display, and a full teardown still restores the original
-                // physical layout.
-                *self.inner.state.lock().unwrap() = Some(active);
-                log!(
-                    "privacy: disabled, physical display restored and cloned with virtual display {target_id}"
-                );
-                return Ok((true, Some(target_id)));
-            }
-        }
         let auto_vdisp_id = active.created_vdisp_id.take();
         // Keep `active.auto_guard_pause` held across `close_by_id` so vdisplay does not
         // capture mid-transition icon positions or schedule a competing restore.
@@ -905,38 +682,7 @@ impl PrivacyController {
         }
 
         log!("privacy: disabled and displays restored");
-        Ok((true, None))
-    }
-
-    /// Retries locking while privacy stays enabled. Used when a service-mode
-    /// teardown could not confirm the lock screen; once it succeeds the normal
-    /// teardown path restores the physical topology.
-    fn schedule_lock_retry(&self, owner_session: u64) {
-        let ctrl = self.clone();
-        let _ = thread::Builder::new().name("privacy-lock-retry".into()).spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline {
-                thread::sleep(Duration::from_secs(2));
-                let still_ours = ctrl
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|active| active.owner_session_id == owner_session);
-                if !still_ours {
-                    return;
-                }
-                if lock_workstation_and_wait(ctrl.inner.service) {
-                    let _ = ctrl.disable_for_session(owner_session, false);
-                    return;
-                }
-            }
-            // Do not leave the host dark forever if the lock screen never
-            // confirms: restore the physical desktop instead.
-            log!("privacy: lock retry window expired; restoring displays");
-            let _ = ctrl.disable_for_session(owner_session, false);
-        });
+        Ok(true)
     }
 
     fn schedule_plain_lock_retry(&self) {
@@ -954,6 +700,26 @@ impl PrivacyController {
 
     pub fn protected_display(&self) -> Option<String> {
         self.inner.state.lock().unwrap().as_ref().map(|a| a.target_vdisp_id.clone())
+    }
+
+    pub fn set_virtual_display_scale(&self, id: &str, percent: u16) -> Result<Option<u16>> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let display = self.inner.vdisplay.as_ref()
+            .and_then(|manager| manager.list().into_iter().find(|display| display.id == id))
+            .ok_or_else(|| anyhow!(tr("虚拟屏当前不可用", "The virtual display is unavailable")))?;
+        let (paths, modes) = query_active_config()?;
+        let (adapter, source) = isolated_scale_source(&paths, &modes, &display).ok_or_else(|| {
+            anyhow!(tr(
+                "复制模式共用桌面缩放，请使用隐私屏或单独的扩展虚拟屏",
+                "Mirrored displays share desktop scaling. Use the privacy screen or an independent extended virtual display.",
+            ))
+        })?;
+        let before = vdisplay::query_monitor_dpi(adapter, source);
+        if !vdisplay::set_monitor_dpi(adapter, source, percent) {
+            bail!(tr("Windows 无法应用该虚拟屏缩放", "Windows could not apply the virtual display scale"));
+        }
+        let after = vdisplay::query_monitor_dpi(adapter, source);
+        Ok(after.filter(|&actual| Some(actual) != before || actual != percent))
     }
 
     pub fn lock_error(&self) -> String {
@@ -997,7 +763,7 @@ impl PrivacyController {
 
     /// Locks the host workstation when `peer_id` disconnects with "lock on disconnect"
     /// enabled (without privacy screen active). Cancels if `peer_id` reconnects within `grace`.
-    pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
+    pub fn lock_after_disconnect(&self, peer_id: &str, grace: Duration) {
         if self.is_active() {
             return;
         }
@@ -1005,7 +771,7 @@ impl PrivacyController {
         let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl = self.clone();
         if grace.is_zero() {
-            log!("privacy: lock-on-disconnect enabled and session closed cleanly; locking workstation");
+            log!("privacy: session closed cleanly; locking workstation");
             let _ = thread::Builder::new().name("disconnect-lock".into()).spawn(move || {
                 if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
                     return;
@@ -1016,7 +782,7 @@ impl PrivacyController {
             return;
         }
         log!(
-            "privacy: lock-on-disconnect enabled; waiting {} s for reconnect before locking workstation",
+            "privacy: waiting {} s for reconnect before locking workstation",
             grace.as_secs()
         );
         let _ = thread::Builder::new().name("disconnect-lock-grace".into()).spawn(move || {
@@ -1031,7 +797,7 @@ impl PrivacyController {
                 return;
             }
             *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
-            log!("privacy: disconnect-lock grace elapsed; locking workstation");
+            log!("privacy grace elapsed; locking workstation");
             let _ = lock_workstation_and_wait(ctrl.inner.service);
         });
     }
@@ -1199,14 +965,6 @@ fn primary_physical_spec(
     fallback
 }
 
-#[derive(Clone)]
-struct VirtualMirrorSource {
-    path: DISPLAYCONFIG_PATH_INFO,
-    target_mode: DISPLAYCONFIG_MODE_INFO,
-    width: u32,
-    height: u32,
-}
-
 fn path_supports_virtual_mode(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
     (path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0
 }
@@ -1227,179 +985,38 @@ fn path_source_mode_idx(path: &DISPLAYCONFIG_PATH_INFO) -> Option<usize> {
         .then_some(idx as usize)
 }
 
-fn target_mode_idx(path: &DISPLAYCONFIG_PATH_INFO) -> u32 {
-    unsafe {
-        if path_supports_virtual_mode(path) {
-            (path.targetInfo.Anonymous.Anonymous._bitfield >> 16) & 0xffff
-        } else {
-            path.targetInfo.Anonymous.modeInfoIdx
+fn isolated_scale_source(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    display: &VirtualDisplayInfo,
+) -> Option<(LUID, u32)> {
+    let target = paths.iter().find(|path| {
+        same_luid(path.targetInfo.adapterId, display.adapter_luid)
+            && path.targetInfo.id == display.target_id
+    })?;
+    let adapter = target.sourceInfo.adapterId;
+    let source = target.sourceInfo.id;
+    if !same_luid(adapter, display.adapter_luid) {
+        return None;
+    }
+    let position = |path: &DISPLAYCONFIG_PATH_INFO| {
+        let mode = modes.get(path_source_mode_idx(path)?)?;
+        (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            && mode.id == path.sourceInfo.id
+            && same_luid(mode.adapterId, path.sourceInfo.adapterId))
+            .then(|| unsafe { mode.Anonymous.sourceMode.position })
+    };
+    let origin = position(target)?;
+    for other in paths.iter().filter(|other| !std::ptr::eq(*other, target)) {
+        if same_luid(other.sourceInfo.adapterId, adapter) && other.sourceInfo.id == source {
+            return None;
+        }
+        let other_origin = position(other)?;
+        if other_origin.x == origin.x && other_origin.y == origin.y {
+            return None;
         }
     }
-}
-
-fn path_target_mode_idx(path: &DISPLAYCONFIG_PATH_INFO) -> Option<usize> {
-    let idx = target_mode_idx(path);
-    (idx != DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID && idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID)
-        .then_some(idx as usize)
-}
-
-/// Selects a source mode for a virtual-mode-aware path. A specified source
-/// mode is implicitly cloned when two paths use equivalent source modes at the
-/// same desktop position, so the clone group id must be left invalid.
-fn set_source_mode_for_clone(path: &mut DISPLAYCONFIG_PATH_INFO, idx: usize) {
-    if path_supports_virtual_mode(path) {
-        path.sourceInfo.Anonymous.Anonymous._bitfield =
-            ((idx as u32 & 0xffff) << 16) | DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;
-    } else {
-        path.sourceInfo.Anonymous.modeInfoIdx = idx as u32;
-    }
-}
-
-/// Selects a target mode for a path. Virtual-mode-aware paths store the target
-/// mode index in the high 16 bits and the desktop-image index in the low bits.
-fn set_target_mode_for_clone(path: &mut DISPLAYCONFIG_PATH_INFO, idx: usize) {
-    if path_supports_virtual_mode(path) {
-        path.targetInfo.Anonymous.Anonymous._bitfield =
-            ((idx as u32 & 0xffff) << 16) | DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;
-    } else {
-        path.targetInfo.Anonymous.modeInfoIdx = idx as u32;
-    }
-}
-
-/// Invalidates a virtual-mode-aware path's desktop-image index while preserving
-/// its target mode index. Windows requires the desktop image to be recomputed
-/// after a source mode's size changes.
-fn invalidate_desktop_image_idx(path: &mut DISPLAYCONFIG_PATH_INFO) {
-    if path_supports_virtual_mode(path) {
-        let target_bits = unsafe { path.targetInfo.Anonymous.Anonymous._bitfield };
-        path.targetInfo.Anonymous.Anonymous._bitfield =
-            (target_bits & 0xffff_0000) | DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;
-    }
-}
-
-/// Captures the active virtual output's target mode before the physical
-/// topology is restored. That target mode is later appended to the restored
-/// configuration while the virtual path receives an equivalent copy of the
-/// primary desktop's source mode, making Windows clone the primary desktop onto
-/// the virtual monitor.
-fn capture_virtual_mirror(target: &VirtualDisplayInfo) -> Option<VirtualMirrorSource> {
-    let (paths, modes) = query_active_config().ok()?;
-    let path = paths.iter().find(|path| {
-        same_luid(path.targetInfo.adapterId, target.adapter_luid)
-            && path.targetInfo.id == target.target_id
-            && (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
-    })?;
-    let target_idx = path_target_mode_idx(path)?;
-    let mode = modes.get(target_idx)?;
-    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
-        return None;
-    }
-    let target_mode = unsafe { mode.Anonymous.targetMode };
-    let width = target_mode.targetVideoSignalInfo.activeSize.cx as u32;
-    let height = target_mode.targetVideoSignalInfo.activeSize.cy as u32;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(VirtualMirrorSource {
-        path: *path,
-        target_mode: *mode,
-        width,
-        height,
-    })
-}
-
-/// Builds a CCD configuration with the original physical layout plus the
-/// session virtual output. The virtual path copies the primary display's source
-/// mode values into its own mode-info record, while its target keeps the
-/// controller's resolution. `SDC_ALLOW_CHANGES` lets Windows choose a
-/// compatible physical target mode and GPU-scale it.
-fn build_mirrored_config(
-    saved_paths: &[DISPLAYCONFIG_PATH_INFO],
-    saved_modes: &[DISPLAYCONFIG_MODE_INFO],
-    virtual_source: &VirtualMirrorSource,
-) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
-    let mut paths = saved_paths.to_vec();
-    let mut modes = saved_modes.to_vec();
-    // Privacy can be disabled from a snapshot that already contains this
-    // session's mirrored virtual path. Remove that path before appending the
-    // fresh clone entry; otherwise SetDisplayConfig receives two paths for the
-    // same target and may keep streaming the physical source instead.
-    paths.retain(|path| {
-        !(same_luid(path.targetInfo.adapterId, virtual_source.path.targetInfo.adapterId)
-            && path.targetInfo.id == virtual_source.path.targetInfo.id)
-    });
-    let (primary, primary_source_idx) = paths
-        .iter()
-        .enumerate()
-        .filter(|(_, path)| (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0)
-        .find_map(|(path_index, path)| {
-            let source_idx = path_source_mode_idx(path)?;
-            let mode = modes.get(source_idx)?;
-            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                return None;
-            }
-            let position = unsafe { mode.Anonymous.sourceMode.position };
-            (position.x == 0 && position.y == 0).then_some((path_index, source_idx))
-        })
-        .ok_or_else(|| anyhow!("no primary display source mode to clone"))?;
-
-    if virtual_source.width == 0 || virtual_source.height == 0 {
-        bail!("virtual display has no target mode to clone");
-    }
-
-    // The clone group's desktop is the virtual target's resolution. The
-    // physical primary keeps its native target mode and scales this desktop.
-    let primary_mode = unsafe { &mut modes[primary_source_idx].Anonymous.sourceMode };
-    primary_mode.width = virtual_source.width;
-    primary_mode.height = virtual_source.height;
-    primary_mode.position = POINTL { x: 0, y: 0 };
-    paths[primary].targetInfo.scaling = DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX;
-    invalidate_desktop_image_idx(&mut paths[primary]);
-
-    // A source mode record belongs to exactly one source. The virtual path is
-    // on another adapter/source, so copy the resized primary mode into its own
-    // record instead of sharing the physical source's mode-info index.
-    let virtual_source_idx = modes.len();
-    let mut virtual_source_mode = modes[primary_source_idx];
-    virtual_source_mode.id = virtual_source.path.sourceInfo.id;
-    virtual_source_mode.adapterId = virtual_source.path.sourceInfo.adapterId;
-    modes.push(virtual_source_mode);
-
-    let virtual_target_idx = modes.len();
-    let mut virtual_mode = virtual_source.target_mode;
-    virtual_mode.id = virtual_source.path.targetInfo.id;
-    virtual_mode.adapterId = virtual_source.path.targetInfo.adapterId;
-    modes.push(virtual_mode);
-
-    let mut virtual_path = virtual_source.path;
-    virtual_path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-    set_source_mode_for_clone(&mut virtual_path, virtual_source_idx);
-    set_target_mode_for_clone(&mut virtual_path, virtual_target_idx);
-    virtual_path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
-    paths.push(virtual_path);
-    Ok((paths, modes))
-}
-
-fn apply_primary_clone_with_virtual(
-    saved_paths: &[DISPLAYCONFIG_PATH_INFO],
-    saved_modes: &[DISPLAYCONFIG_MODE_INFO],
-    virtual_source: &VirtualMirrorSource,
-) -> Result<()> {
-    let (paths, modes) = build_mirrored_config(saved_paths, saved_modes, virtual_source)?;
-    let rc = unsafe {
-        SetDisplayConfig(
-            Some(&paths),
-            Some(&modes),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE,
-        )
-    };
-    if rc != ERROR_SUCCESS.0 as i32 {
-        bail!(
-            "{} (SetDisplayConfig clone={rc})",
-            tr("无法建立主屏与虚拟屏的复制显示", "Could not clone the primary display to the virtual display")
-        );
-    }
-    Ok(())
+    Some((adapter, source))
 }
 
 fn apply_virtual_dpi(target_vd: &VirtualDisplayInfo, target_dpi: u16) -> bool {
@@ -1789,6 +1406,44 @@ mod tests {
     }
 
     #[test]
+    fn virtual_scaling_requires_an_independent_desktop_source() {
+        let physical = LUID { LowPart: 1, HighPart: 0 };
+        let virtual_adapter = LUID { LowPart: 2, HighPart: 0 };
+        let display = virtual_display_info(virtual_adapter, 7);
+        let path = |adapter, source, target, mode_idx| {
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            path.sourceInfo.adapterId = adapter;
+            path.sourceInfo.id = source;
+            path.sourceInfo.Anonymous.modeInfoIdx = mode_idx;
+            path.targetInfo.adapterId = adapter;
+            path.targetInfo.id = target;
+            path
+        };
+        let mode = |adapter, source, x| {
+            let mut mode = DISPLAYCONFIG_MODE_INFO::default();
+            mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            mode.adapterId = adapter;
+            mode.id = source;
+            mode.Anonymous.sourceMode.position = POINTL { x, y: 0 };
+            mode
+        };
+        let local_path = path(physical, 3, 4, 0);
+        let remote_path = path(virtual_adapter, 5, 7, 1);
+        let extended = [mode(physical, 3, 0), mode(virtual_adapter, 5, 1920)];
+        let mirrored = [mode(physical, 3, 0), mode(virtual_adapter, 5, 0)];
+
+        let (adapter, source) = isolated_scale_source(&[local_path, remote_path], &extended, &display).unwrap();
+        assert!(same_luid(adapter, virtual_adapter));
+        assert_eq!(source, 5);
+        assert!(isolated_scale_source(&[remote_path], &mirrored, &display).is_some());
+        assert!(isolated_scale_source(&[local_path, remote_path], &mirrored, &display).is_none());
+        assert!(isolated_scale_source(&[local_path], &extended, &display).is_none());
+
+        let shared_path = path(virtual_adapter, 5, 8, 1);
+        assert!(isolated_scale_source(&[remote_path, shared_path], &extended, &display).is_none());
+    }
+
+    #[test]
     fn physical_clone_path_is_not_misidentified_as_virtual_by_gdi_name() {
         let physical_luid = LUID { LowPart: 1, HighPart: 0 };
         let virtual_luid = LUID { LowPart: 2, HighPart: 0 };
@@ -1808,222 +1463,6 @@ mod tests {
 
         virtual_path.targetInfo.id = 8;
         assert!(!path_is_virtual(&virtual_path, &[virtual_display]));
-    }
-
-    #[test]
-    fn mirrored_config_clones_primary_source_at_virtual_target_size() {
-        let luid = LUID { LowPart: 1, HighPart: 0 };
-        let mut physical_source = DISPLAYCONFIG_MODE_INFO::default();
-        physical_source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-        physical_source.id = 1;
-        physical_source.adapterId = luid;
-        physical_source.Anonymous.sourceMode.width = 2560;
-        physical_source.Anonymous.sourceMode.height = 1600;
-        let mut physical_target = DISPLAYCONFIG_MODE_INFO::default();
-        physical_target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        physical_target.id = 1;
-        physical_target.adapterId = luid;
-
-        let mut physical_path = DISPLAYCONFIG_PATH_INFO::default();
-        physical_path.flags = DISPLAYCONFIG_PATH_ACTIVE;
-        physical_path.sourceInfo.adapterId = luid;
-        physical_path.sourceInfo.Anonymous.modeInfoIdx = 0;
-        physical_path.targetInfo.adapterId = luid;
-        physical_path.targetInfo.Anonymous.modeInfoIdx = 1;
-
-        let mut virtual_path = DISPLAYCONFIG_PATH_INFO::default();
-        virtual_path.flags = DISPLAYCONFIG_PATH_ACTIVE;
-        virtual_path.sourceInfo.adapterId = LUID { LowPart: 2, HighPart: 0 };
-        virtual_path.targetInfo.adapterId = LUID { LowPart: 2, HighPart: 0 };
-        virtual_path.targetInfo.id = 7;
-
-        let mut virtual_target = DISPLAYCONFIG_MODE_INFO::default();
-        virtual_target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        virtual_target.id = 7;
-        virtual_target.adapterId = LUID { LowPart: 2, HighPart: 0 };
-        virtual_target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx = 1920;
-        virtual_target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = 1080;
-        let virtual_source = VirtualMirrorSource {
-            path: virtual_path,
-            target_mode: virtual_target,
-            width: 1920,
-            height: 1080,
-        };
-
-        let (paths, modes) = build_mirrored_config(
-            &[physical_path],
-            &[physical_source, physical_target],
-            &virtual_source,
-        )
-        .unwrap();
-        assert_eq!(paths.len(), 2);
-        assert_eq!(modes.len(), 4);
-        unsafe {
-            assert_eq!(paths[1].sourceInfo.Anonymous.modeInfoIdx, 2);
-            assert_eq!(paths[1].targetInfo.Anonymous.modeInfoIdx, 3);
-        }
-        unsafe {
-            assert_eq!(modes[0].Anonymous.sourceMode.width, 1920);
-            assert_eq!(modes[0].Anonymous.sourceMode.height, 1080);
-            assert_eq!(modes[2].Anonymous.sourceMode.width, 1920);
-            assert_eq!(modes[2].Anonymous.sourceMode.height, 1080);
-            assert_eq!(modes[2].adapterId, LUID { LowPart: 2, HighPart: 0 });
-        }
-    }
-
-    #[test]
-    fn mirrored_config_dedupes_existing_virtual_path_and_uses_virtual_mode_bitfields() {
-        let luid = LUID { LowPart: 1, HighPart: 0 };
-        let vluid = LUID { LowPart: 2, HighPart: 0 };
-        let mut physical_source = DISPLAYCONFIG_MODE_INFO::default();
-        physical_source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-        physical_source.id = 1;
-        physical_source.adapterId = luid;
-        physical_source.Anonymous.sourceMode.width = 2560;
-        physical_source.Anonymous.sourceMode.height = 1600;
-        let mut physical_target = DISPLAYCONFIG_MODE_INFO::default();
-        physical_target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        physical_target.id = 1;
-        physical_target.adapterId = luid;
-
-        let mut physical_path = DISPLAYCONFIG_PATH_INFO::default();
-        physical_path.flags = DISPLAYCONFIG_PATH_ACTIVE;
-        physical_path.sourceInfo.adapterId = luid;
-        physical_path.sourceInfo.Anonymous.modeInfoIdx = 0;
-        physical_path.targetInfo.adapterId = luid;
-        physical_path.targetInfo.Anonymous.modeInfoIdx = 1;
-
-        let mut virtual_path = DISPLAYCONFIG_PATH_INFO::default();
-        virtual_path.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
-        virtual_path.sourceInfo.adapterId = vluid;
-        virtual_path.sourceInfo.Anonymous.Anonymous._bitfield =
-            DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;
-        virtual_path.targetInfo.adapterId = vluid;
-        virtual_path.targetInfo.id = 7;
-        virtual_path.targetInfo.Anonymous.Anonymous._bitfield =
-            DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;
-
-        let mut virtual_target = DISPLAYCONFIG_MODE_INFO::default();
-        virtual_target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        virtual_target.id = 7;
-        virtual_target.adapterId = vluid;
-        virtual_target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx = 1920;
-        virtual_target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = 1080;
-        let virtual_source = VirtualMirrorSource {
-            path: virtual_path,
-            target_mode: virtual_target,
-            width: 1920,
-            height: 1080,
-        };
-
-        let (paths, modes) = build_mirrored_config(
-            &[physical_path, virtual_path],
-            &[physical_source, physical_target],
-            &virtual_source,
-        )
-        .unwrap();
-        assert_eq!(paths.len(), 2);
-        assert_eq!(
-            paths
-                .iter()
-                .filter(|path| {
-                    same_luid(path.targetInfo.adapterId, vluid) && path.targetInfo.id == 7
-                })
-                .count(),
-            1
-        );
-        let clone = &paths[1];
-        assert_eq!(source_mode_idx(clone), 2);
-        assert_eq!(target_mode_idx(clone), 3);
-        unsafe {
-            assert_eq!(
-                clone.sourceInfo.Anonymous.Anonymous._bitfield & 0xffff,
-                DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID
-            );
-            assert_eq!(
-                clone.targetInfo.Anonymous.Anonymous._bitfield & 0xffff,
-                DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID
-            );
-            assert_eq!(modes[3].Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx, 1920);
-            assert_eq!(modes[3].Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy, 1080);
-        }
-    }
-
-    #[test]
-    fn mirrored_config_invalidates_physical_desktop_image_after_source_resize() {
-        let luid = LUID { LowPart: 1, HighPart: 0 };
-        let vluid = LUID { LowPart: 2, HighPart: 0 };
-        let mut physical_source = DISPLAYCONFIG_MODE_INFO::default();
-        physical_source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-        physical_source.id = 1;
-        physical_source.adapterId = luid;
-        physical_source.Anonymous.sourceMode.width = 2560;
-        physical_source.Anonymous.sourceMode.height = 1600;
-        let mut physical_target = DISPLAYCONFIG_MODE_INFO::default();
-        physical_target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        physical_target.id = 1;
-        physical_target.adapterId = luid;
-
-        let mut physical_path = DISPLAYCONFIG_PATH_INFO::default();
-        physical_path.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
-        physical_path.sourceInfo.adapterId = luid;
-        physical_path.sourceInfo.Anonymous.Anonymous._bitfield =
-            DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;
-        physical_path.targetInfo.adapterId = luid;
-        physical_path.targetInfo.Anonymous.Anonymous._bitfield = (1 << 16) | 9;
-
-        let mut virtual_path = DISPLAYCONFIG_PATH_INFO::default();
-        virtual_path.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
-        virtual_path.sourceInfo.adapterId = vluid;
-        virtual_path.targetInfo.adapterId = vluid;
-        virtual_path.targetInfo.id = 7;
-
-        let mut virtual_target = DISPLAYCONFIG_MODE_INFO::default();
-        virtual_target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
-        virtual_target.id = 7;
-        virtual_target.adapterId = vluid;
-        virtual_target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx = 1920;
-        virtual_target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = 1080;
-        let virtual_source = VirtualMirrorSource {
-            path: virtual_path,
-            target_mode: virtual_target,
-            width: 1920,
-            height: 1080,
-        };
-
-        let (paths, modes) = build_mirrored_config(
-            &[physical_path],
-            &[physical_source, physical_target],
-            &virtual_source,
-        )
-        .unwrap();
-        assert_eq!(source_mode_idx(&paths[0]), 0);
-        assert_eq!(target_mode_idx(&paths[0]), 1);
-        unsafe {
-            assert_eq!(
-                paths[0].targetInfo.Anonymous.Anonymous._bitfield & 0xffff,
-                DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID
-            );
-            assert_eq!(modes[0].Anonymous.sourceMode.width, 1920);
-            assert_eq!(modes[0].Anonymous.sourceMode.height, 1080);
-        }
-    }
-
-    #[test]
-    fn disabled_mirror_reports_no_privacy_but_keeps_the_virtual_session() {
-        let controller = test_controller();
-        let mut active = test_active("peer-a", 11);
-        active.enabled = false;
-        *controller.inner.state.lock().unwrap() = Some(active);
-
-        assert!(!controller.is_active());
-        assert!(controller.has_virtual_session());
-        assert_eq!(controller.protected_display().as_deref(), Some("test-vdisplay"));
-        assert!(!controller.on_peer_connected("peer-a", 12));
-        assert_eq!(
-            controller.inner.state.lock().unwrap().as_ref().unwrap().owner_session_id,
-            12
-        );
     }
 
     #[test]
