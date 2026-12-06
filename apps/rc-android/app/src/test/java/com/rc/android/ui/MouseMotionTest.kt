@@ -26,9 +26,17 @@ class MouseMotionTest {
     )
 
     @Test
-    fun idleHoverDoesNotMapOrSendPosition() {
-        mouse.handle(MotionEvent.ACTION_HOVER_MOVE, 0, 0) { error("idle hover mapped") }
-        assertEquals(emptyList<String>(), events)
+    fun idleHoverSendsPositionWithoutGeneratingButtonOrWheelEvents() {
+        mouse.handle(MotionEvent.ACTION_HOVER_MOVE, 0, 0) { 0.4f to 0.6f }
+        assertEquals(listOf("move 0.4 0.6"), events)
+    }
+
+    @Test
+    fun idleHoverMovesPointerBeforeClickAndClickStillTriggers() {
+        mouse.handle(MotionEvent.ACTION_HOVER_MOVE, 0, 0) { 0.4f to 0.6f }
+        mouse.handle(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_PRIMARY, 0) { 0.4f to 0.6f }
+        mouse.handle(MotionEvent.ACTION_UP, 0, 0) { 0.4f to 0.6f }
+        assertEquals(listOf("move 0.4 0.6", "move 0.4 0.6", "button 0 true", "move 0.4 0.6", "button 0 false"), events)
     }
 
     @Test

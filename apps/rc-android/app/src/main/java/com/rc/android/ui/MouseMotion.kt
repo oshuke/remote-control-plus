@@ -78,11 +78,9 @@ internal class MouseMotion(
         mapAtPointer: (clampToStream: Boolean) -> Pair<Float, Float>?,
     ) {
         val dragging = remoteButtons != 0
-        if (!dragging && action == MotionEvent.ACTION_HOVER_MOVE && buttonState == 0) return
-
         val changes = buttons.update(action, buttonState, actionButton)
         val scroll = vertical != 0 || horizontal != 0
-        if (!dragging && !scroll && changes.none { it.down }) return
+        if (!dragging && !scroll && action != MotionEvent.ACTION_HOVER_MOVE && changes.none { it.down }) return
 
         val position = mapAtPointer(dragging)
         if (position != null) onMove(position.first, position.second)
