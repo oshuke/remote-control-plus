@@ -1814,8 +1814,17 @@ private fun AnchoredFloatingControls(
     val haptics = LocalHapticFeedback.current
     var dragging by remember { mutableStateOf(false) }
     var dimmed by remember { mutableStateOf(false) }
-    var horizontalFraction by rememberSaveable { mutableFloatStateOf(1f) }
-    var verticalFraction by rememberSaveable { mutableFloatStateOf(0.5f) }
+    // Position persists across sessions (item 27); default is top-center.
+    val capsuleContext = LocalContext.current
+    val savedPosition = remember { FullscreenCapsuleStore.load(capsuleContext) }
+    var horizontalFraction by rememberSaveable { mutableFloatStateOf(savedPosition.horizontal) }
+    var verticalFraction by rememberSaveable { mutableFloatStateOf(savedPosition.vertical) }
+    fun persistCapsulePosition() {
+        FullscreenCapsuleStore.save(
+            capsuleContext,
+            FullscreenCapsulePosition(horizontalFraction, verticalFraction),
+        )
+    }
     val inUse = pressed || hovered || dragging
     LaunchedEffect(collapsed, inUse) {
         dimmed = false
@@ -1886,8 +1895,14 @@ private fun AnchoredFloatingControls(
                         dragging = true
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     },
-                    onDragEnd = { dragging = false },
-                    onDragCancel = { dragging = false },
+                    onDragEnd = {
+                        dragging = false
+                        persistCapsulePosition()
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        persistCapsulePosition()
+                    },
                 ) { _, delta ->
                     if (travelX > 0f) horizontalFraction = (horizontalFraction + delta.x / travelX).coerceIn(0f, 1f)
                     if (travelY > 0f) verticalFraction = (verticalFraction + delta.y / travelY).coerceIn(0f, 1f)
