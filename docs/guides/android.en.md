@@ -110,3 +110,7 @@ Tap ⌨ on the capsule or tap with three fingers to open the translucent top sho
 - **Full PC keyboard**: expand for `Esc`, `Tab`, F1–F12, arrows, `Home` / `End`, `Del`, etc.
 - **Magnetic / USB / Bluetooth keyboards**: keys and chords go straight to Windows in fullscreen. If Android reserves the Windows key as Home, tap **Start** in the keyboard bar to open the remote Start menu.
 - **`Ctrl` / `Alt` / `Shift` / `Win`**: tap once (light blue) to apply to the next key only, e.g. `Ctrl` then `C`. Double-tap (solid blue) to keep it held; tap again to release.
+## 9. External mouse and Xbox gamepad
+
+- **Bluetooth / USB mouse**: plug in or pair to control the remote PC directly; attaching an external keyboard or mouse switches to **Peripheral mode** automatically (see section 6). Native pointer capture may vary on some OEM ROMs.
+- **Bluetooth / wired & virtual gamepad**: supports up to 4 Xbox 360 gamepad slots with rumble feedback (installs ViGEmBus on the Windows host on demand). Without a physical controller, tap the gamepad button on the capsule to toggle the customizable on-screen virtual gamepad, with layout/size/haptics controls and local try-out mode in Control Center.

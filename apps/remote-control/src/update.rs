@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
 const GITHUB_REPO: &str = "oshuke/remote-control-plus";
+pub const GITHUB_URL: &str = "https://github.com/oshuke/remote-control-plus";
 
 pub fn windows_download_url() -> String {
     format!("https://github.com/{GITHUB_REPO}/releases/latest/download/remote-control-plus.exe")

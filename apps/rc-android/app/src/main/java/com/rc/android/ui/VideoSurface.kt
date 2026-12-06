@@ -15,6 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -44,10 +45,27 @@ fun VideoSurface(
     onExternalPointerEvent: ((MotionEvent) -> Boolean)? = null,
     onExternalKeyEvent: ((KeyEvent) -> Boolean)? = null,
     pointerIcon: PointerIcon? = null,
+    hideSystemPointer: Boolean = false,
 ) {
     val density = LocalDensity.current
     val cornerRadiusPx = with(density) { cornerRadius.toPx() }
     var glViewRef by remember { mutableStateOf<GlVideoSurfaceView?>(null) }
+
+    // Resolve the pointer icon once: an explicit `pointerIcon` wins; otherwise
+    // `hideSystemPointer` (Peripheral mode) hides the system pointer with a
+    // 1x1 transparent icon.
+    val resolvedPointerIcon = pointerIcon ?: if (hideSystemPointer) {
+        runCatching {
+            PointerIcon.create(
+                android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888),
+                0f,
+                0f,
+            )
+        }.getOrNull()
+            ?: PointerIcon.getSystemIcon(LocalContext.current, PointerIcon.TYPE_NULL)
+    } else {
+        null
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -69,7 +87,7 @@ fun VideoSurface(
                     view.isFocusable = true
                     view.isFocusableInTouchMode = true
                     view.externalKeyEventHandler = onExternalKeyEvent
-                    view.pointerIcon = pointerIcon
+                    view.pointerIcon = resolvedPointerIcon
                     view.setOnGenericMotionListener { _, event ->
                         view.requestFocus()
                         onExternalPointerEvent?.invoke(event) == true
@@ -98,7 +116,7 @@ fun VideoSurface(
                 view.isFocusable = true
                 view.isFocusableInTouchMode = true
                 view.externalKeyEventHandler = onExternalKeyEvent
-                view.pointerIcon = pointerIcon
+                view.pointerIcon = resolvedPointerIcon
                 view.setOnGenericMotionListener { _, event ->
                     view.requestFocus()
                     onExternalPointerEvent?.invoke(event) == true

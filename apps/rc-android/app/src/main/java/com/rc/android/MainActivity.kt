@@ -113,6 +113,9 @@ import com.rc.android.ui.isPeripheralKeyboard
 import com.rc.android.ui.hardwareWheelDelta
 import com.rc.android.ui.HubScreen
 import com.rc.android.ui.QrScannerScreen
+import com.rc.android.ui.ReleaseNotesOverlay
+import com.rc.android.update.ReleaseNotesPayload
+import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
 import com.rc.android.ui.SettingsScreen
@@ -235,11 +238,15 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val state by vm.ui.collectAsState()
+            val updater = remember { vm.updater(this@MainActivity) }
+            val updatePhase by updater.phase.collectAsState()
             // Passed down as State and read only where shown, so 4 Hz updates skip this tree.
             val liveStats = vm.liveStats.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
+            var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
+            var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             val config = LocalConfiguration.current
             val systemDark = isSystemInDarkTheme()
             val isDark = when (state.themeMode) {
@@ -248,6 +255,14 @@ class MainActivity : FragmentActivity() {
                 ThemeMode.System -> systemDark
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
+            LaunchedEffect(Unit) {
+                postUpdateNotes = ReleaseNotesStore.pendingOnLaunch(
+                    context = this@MainActivity,
+                    currentVersion = updater.currentVersion,
+                    currentCode = updater.currentCode,
+                    isEn = strings.isEn,
+                )
+            }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var exitConfirmationOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
@@ -315,6 +330,18 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                     AppLayer.Devices -> {}
+                }
+            }
+
+            val activeReleaseNotes = manualReleaseNotes
+                ?: postUpdateNotes?.takeIf { state.layer == AppLayer.Devices && !settingsOpen && !qrScannerOpen }
+
+            BackHandler(enabled = activeReleaseNotes != null) {
+                if (manualReleaseNotes != null) {
+                    manualReleaseNotes = null
+                } else {
+                    ReleaseNotesStore.markSeen(this@MainActivity, updater.currentCode)
+                    postUpdateNotes = null
                 }
             }
 
@@ -412,14 +439,19 @@ class MainActivity : FragmentActivity() {
                                         onSetPrivacyScreenEnabled = { vm.setPrivacyScreenEnabled(it) },
                                         lockOnDisconnectEnabled = state.lockOnDisconnectEnabled,
                                         onSetLockOnDisconnectEnabled = { vm.setLockOnDisconnectEnabled(it) },
-                                        version = BuildConfig.VERSION_NAME,
-                                        onCheckUpdate = {
-                                            val uri = Uri.parse("https://github.com/oshuke/remote-control-plus/releases/latest/download/remote-control-plus.apk")
-                                            try {
-                                                startActivity(Intent(Intent.ACTION_VIEW, uri))
-                                            } catch (_: ActivityNotFoundException) {
-                                                vm.showToast(if (strings.isEn) "No browser available" else "未找到可打开链接的浏览器")
-                                            }
+                                        version = updater.currentVersion,
+                                        update = updatePhase,
+                                        onCheckUpdate = { updater.check() },
+                                        onUpdateNow = { updater.update() },
+                                        onRetryUpdate = { updater.retry() },
+                                        onInstall = { updater.install() },
+                                        onOpenReleaseNotes = {
+                                            manualReleaseNotes = ReleaseNotesStore.currentNotes(
+                                                context = this@MainActivity,
+                                                currentVersion = updater.currentVersion,
+                                                currentCode = updater.currentCode,
+                                                isEn = strings.isEn,
+                                            )
                                         },
                                         onBack = { settingsOpen = false },
                                     )
@@ -453,6 +485,7 @@ class MainActivity : FragmentActivity() {
                                     },
                                     onEnterFullscreen = { vm.enterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
+                                    onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
@@ -742,6 +775,18 @@ class MainActivity : FragmentActivity() {
                         },
                     )
 
+                    ReleaseNotesOverlay(
+                        payload = activeReleaseNotes,
+                        onDismiss = {
+                            if (manualReleaseNotes != null) {
+                                manualReleaseNotes = null
+                            } else {
+                                ReleaseNotesStore.markSeen(this@MainActivity, updater.currentCode)
+                                postUpdateNotes = null
+                            }
+                        },
+                    )
+
                     // Floating Liquid Glass Toast
                     AnimatedVisibility(
                         visible = state.toastMessage != null,
@@ -807,6 +852,7 @@ class MainActivity : FragmentActivity() {
     override fun onPause() {
         inputManager.unregisterInputDeviceListener(peripheralDeviceListener)
         super.onPause()
+        if (!isChangingConfigurations) vm.onGamepadPause()
     }
 
     private fun refreshPeripheralDevices() {
@@ -845,6 +891,9 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (vm.handleGamepadMotionEvent(ev)) {
+            return true
+        }
         if (handleFullscreenExternalMouse(ev)) return true
         if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
             when (ev.actionMasked) {
@@ -907,6 +956,17 @@ class MainActivity : FragmentActivity() {
                 val primary = if (ev.actionButton != 0) ev.actionButton == MotionEvent.BUTTON_PRIMARY
                     else ev.buttonState == 0 || ev.buttonState == MotionEvent.BUTTON_PRIMARY
                 if (press) mouseTextTarget = null
+                // Upstream: record secondary/forward button timings so the VM's
+                // back/forward dedup (ExternalMouseState) keeps working.
+                if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
+                    val btn = ev.actionButton
+                    val now = SystemClock.uptimeMillis()
+                    if (btn == MotionEvent.BUTTON_SECONDARY || btn == MotionEvent.BUTTON_BACK) {
+                        vm.recordMouseSecondaryOrBackMotion(now)
+                    } else if (btn == MotionEvent.BUTTON_FORWARD) {
+                        vm.recordMouseForwardMotion(now)
+                    }
+                }
                 mouseMotion.handle(
                     action = action,
                     buttonState = ev.buttonState,
@@ -964,12 +1024,28 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (vm.handleGamepadKeyEvent(event)) {
+            return true
+        }
         val layer = vm.ui.value.layer
         if (layer == AppLayer.Fullscreen && event.action == KeyEvent.ACTION_DOWN &&
             event.keyCode in setOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_TAB)
         ) mouseTextTarget = null
         if (layer == AppLayer.Fullscreen && handleFullscreenHardwareKey(event)) {
             return true
+        }
+        if (
+            layer == AppLayer.Fullscreen &&
+            event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+        ) {
+            val isDown = event.action == KeyEvent.ACTION_DOWN
+            val isRepeat = event.repeatCount > 0
+            val now = SystemClock.uptimeMillis()
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_BACK -> return vm.handleMouseBackKey(isDown, isRepeat, now)
+                KeyEvent.KEYCODE_FORWARD -> return vm.handleMouseForwardKey(isDown, isRepeat, now)
+            }
         }
         val remoteLive = vm.ui.value.activeDevice != null &&
             (vm.ui.value.sessionPhase == SessionPhase.Connected ||

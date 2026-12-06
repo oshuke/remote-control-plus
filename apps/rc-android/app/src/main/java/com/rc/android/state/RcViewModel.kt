@@ -17,17 +17,26 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rc.android.audio.AudioPlayer
+import com.rc.android.input.ExternalMouseState
+import com.rc.android.input.GamepadController
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
 import com.rc.android.model.DeviceHomeSnapshot
+import com.rc.android.model.GDRIVER_FAILED
+import com.rc.android.model.GDRIVER_INSTALLED
+import com.rc.android.model.GDRIVER_NOT_INSTALLED
+import com.rc.android.model.GDRIVER_UNKNOWN
+import com.rc.android.model.GamepadState
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HINT_LOCKED
 import com.rc.android.model.HostCursor
@@ -45,6 +54,7 @@ import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
+import com.rc.android.update.AppUpdater
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.TouchMode
 import com.rc.android.ui.DockIconNormalizer
@@ -118,6 +128,12 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private var appContext: Context? = null
 
+    @Volatile
+    private var appUpdater: AppUpdater? = null
+
+    fun updater(context: Context): AppUpdater =
+        appUpdater ?: AppUpdater(context).also { appUpdater = it }
+
     /** True while a non-virtual keyboard/mouse/touchpad is attached. */
     private var cursorModeSent: Boolean? = null
     private var temporaryLeaveDeadlineMs = 0L
@@ -152,9 +168,20 @@ class RcViewModel : ViewModel(), NativeCallback {
         },
     )
 
+    private var gamepadController: GamepadController? = null
+
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        if (gamepadController == null) {
+            gamepadController = GamepadController(
+                context = appCtx,
+                onSendState = { gs -> sendGamepadState(gs) },
+                onPhysicalCountChanged = { count ->
+                    _ui.update { if (it.physicalGamepadCount == count) it else it.copy(physicalGamepadCount = count) }
+                },
+            ).also { it.start() }
+        }
         if (initialized) {
             triggerScan(appCtx)
             return
@@ -378,6 +405,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
     fun onBackground() {
         appInForeground = false
+        onGamepadPause()
         releaseMulticastLock()
         audioPlayer.stopAndRelease()
         lifecycleExecutor.execute { RcNative.nativeOnBackground() }
@@ -689,6 +717,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         sessionGen.incrementAndGet()
         temporaryLeaveDeadlineMs = 0L
         cursorModeSent = null
+        gamepadController?.disconnectAll()
         decoder.resetSession()
         audioPlayer.stopAndRelease()
         pendingLiveVolume.set(-1)
@@ -888,6 +917,20 @@ class RcViewModel : ViewModel(), NativeCallback {
         syncHostQuality()
     }
 
+    fun moveWindowToMonitor(window: RunningWindowItem, monitorIndex: Int) {
+        val targetIdx = monitorIndex.coerceIn(0, 255)
+        _ui.update { st ->
+            st.copy(
+                windows = st.windows.map { w ->
+                    if (w.hwnd == window.hwnd) w.copy(monitor = targetIdx, minimized = false) else w
+                },
+            )
+        }
+        sessionCtrlExecutor.execute {
+            RcNative.nativeMoveWindowToMonitor(window.hwnd, targetIdx)
+        }
+    }
+
     fun setQuality(transform: (QualityPrefs) -> QualityPrefs) {
         val prev = _ui.value.quality
         val next = transform(prev)
@@ -904,7 +947,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
-            next.mbpsPreset != prev.mbpsPreset
+            next.mbpsPreset != prev.mbpsPreset ||
+            next.yuv444 != prev.yuv444
         ) {
             syncHostQuality()
         }
@@ -1075,7 +1119,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val autoFps = q.fpsPreset == 0
             val fps = if (autoFps) 60 else q.fpsPreset.coerceIn(15, 240)
             val kbps = if (q.mbpsPreset <= 0) 0 else q.mbpsPreset * 1000
-            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, false, autoFps)
+            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, q.yuv444, autoFps)
         }
     }
 
@@ -1084,13 +1128,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         val rawRes = sp.getInt("res", 0)
         val rawFps = sp.getInt("fps", 0)
         val rawMbps = sp.getInt("mbps", 0)
+        val rawYuv444 = sp.getBoolean("yuv444", false)
         val rawRelayOnly = sp.getBoolean("relay_only", false)
         val rawShowStatsHud = sp.getBoolean("show_stats_hud", false)
         val rawViewScale = sp.getInt("view_scale", 100)
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
-            fpsPreset = if (rawFps in setOf(0, 30, 60, 120, 144)) rawFps else 0,
-            mbpsPreset = if (rawMbps in setOf(0, 10, 20, 40, 80)) rawMbps else 0,
+            fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144)) rawFps else 0,
+            mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80)) rawMbps else 0,
+            yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
             showStatsHud = rawShowStatsHud,
             viewScalePercent = if (rawViewScale in setOf(100, 125, 150, 175, 200)) rawViewScale else 100,
@@ -1102,6 +1148,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             .putInt("res", q.resPreset)
             .putInt("fps", q.fpsPreset)
             .putInt("mbps", q.mbpsPreset)
+            .putBoolean("yuv444", q.yuv444)
             .putBoolean("relay_only", q.relayOnly)
             .putBoolean("show_stats_hud", q.showStatsHud)
             .putInt("view_scale", q.viewScalePercent)
@@ -1129,9 +1176,25 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    val externalMouseState = ExternalMouseState()
+
     fun sendMouseButton(button: Int, down: Boolean) {
         RcNative.nativeSendMouseButton(button, down)
     }
+
+    fun recordMouseSecondaryOrBackMotion(nowMs: Long) {
+        externalMouseState.recordSecondaryOrBackMotion(nowMs)
+    }
+
+    fun recordMouseForwardMotion(nowMs: Long) {
+        externalMouseState.recordForwardMotion(nowMs)
+    }
+
+    fun handleMouseBackKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
+        externalMouseState.handleMouseBackKey(isDown, isRepeat, nowMs, ::sendMouseButton)
+
+    fun handleMouseForwardKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
+        externalMouseState.handleMouseForwardKey(isDown, isRepeat, nowMs, ::sendMouseButton)
 
     fun sendPen(
         phase: Int,
@@ -1149,6 +1212,72 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendPen(phase, x, y, p, tiltXDeg, tiltYDeg, flags)
     }
 
+    fun sendGamepadState(state: GamepadState) {
+        if (_ui.value.gamepadDriverStatus == GDRIVER_UNKNOWN) return
+        RcNative.nativeSendGamepadState(
+            state.slot,
+            state.activeMask,
+            state.buttons,
+            state.lt,
+            state.rt,
+            state.lx,
+            state.ly,
+            state.rx,
+            state.ry,
+        )
+    }
+
+    fun installGamepadDriver() {
+        _ui.update { it.copy(gamepadDriverBannerDismissed = false) }
+        ioExecutor.execute { RcNative.nativeInstallGamepadDriver() }
+    }
+
+    fun dismissGamepadDriverBanner() {
+        _ui.update { it.copy(gamepadDriverBannerDismissed = true) }
+    }
+
+    fun setVirtualGamepadOpen(open: Boolean) {
+        if (open && _ui.value.gamepadDriverStatus == GDRIVER_UNKNOWN) {
+            val isEn = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+            showToast(
+                if (isEn) "Remote PC is on an older version; update it to use gamepad"
+                else "对方电脑版本较旧，请先更新电脑端以支持手柄"
+            )
+            return
+        }
+        _ui.update { it.copy(virtualGamepadOpen = open) }
+        gamepadController?.setVirtualActive(open)
+    }
+
+    fun updateVirtualGamepad(
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
+    ) {
+        gamepadController?.updateVirtualState(buttons, lt, rt, lx, ly, rx, ry)
+    }
+
+    fun handleGamepadKeyEvent(event: KeyEvent): Boolean {
+        val st = _ui.value
+        if (st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return false
+        return gamepadController?.onKeyEvent(event) == true
+    }
+
+    fun handleGamepadMotionEvent(event: MotionEvent): Boolean {
+        val st = _ui.value
+        if (st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return false
+        return gamepadController?.onGenericMotionEvent(event) == true
+    }
+
+    fun onGamepadPause() {
+        gamepadController?.disconnectAll()
+        _ui.update { if (it.virtualGamepadOpen) it.copy(virtualGamepadOpen = false) else it }
+    }
+
     fun sendWheel(delta: Int, horizontal: Boolean = false) {
         RcNative.nativeSendWheel(delta, horizontal)
     }
@@ -1156,6 +1285,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     // Input calls only queue a message: they run right here so keys, text and
     // sticky-modifier releases reach the host in the order they were made.
     fun releaseAllInput() {
+        externalMouseState.releaseAll(::sendMouseButton)
         RcNative.nativeReleaseAll()
     }
 
@@ -1269,6 +1399,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         // Fullscreen shows nothing about a lost session: the hub says why and offers to reconnect.
         val leave = (phase == SessionPhase.Disconnected || phase == SessionPhase.Error) &&
             _ui.value.layer == AppLayer.Fullscreen
+        val resetGamepad = phase != SessionPhase.Connected && phase != SessionPhase.Paused
         _ui.update { st ->
             maybeAutoOpenNoDisplay(
                 st.copy(
@@ -1279,6 +1410,9 @@ class RcViewModel : ViewModel(), NativeCallback {
                     sessionMessage = message,
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
+                    virtualGamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
+                    gamepadDriverStatus = if (resetGamepad) GDRIVER_UNKNOWN else st.gamepadDriverStatus,
+                    gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
                 ),
             )
         }
@@ -1693,6 +1827,40 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    override fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int) {
+        gamepadController?.onRumble(slot, largeMotor, smallMotor)
+    }
+
+    override fun onGamepadDriverStatus(status: Int, error: String) {
+        val prevStatus = _ui.value.gamepadDriverStatus
+        val strings = com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage)
+        _ui.update {
+            it.copy(
+                gamepadDriverStatus = status,
+                gamepadDriverError = error,
+                gamepadDriverBannerDismissed = if (status == GDRIVER_NOT_INSTALLED || status == GDRIVER_FAILED) {
+                    false
+                } else {
+                    it.gamepadDriverBannerDismissed
+                },
+            )
+        }
+        when (status) {
+            GDRIVER_INSTALLED -> {
+                if (prevStatus != GDRIVER_UNKNOWN && prevStatus != GDRIVER_INSTALLED) {
+                    val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+                    mainHandler.post { showToast(if (en) "Gamepad driver installed" else "手柄驱动已安装") }
+                }
+            }
+            GDRIVER_FAILED -> mainHandler.post {
+                val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
+                val failed = if (en) "Gamepad driver install failed" else "手柄驱动安装失败"
+                val msg = if (error.isNotBlank()) "$failed：$error" else failed
+                showToast(msg)
+            }
+        }
+    }
+
     override fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean) {
         mainHandler.removeCallbacks(privacyTimeout)
         _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null) }
@@ -1801,6 +1969,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         networkCallback = null
         releaseMulticastLock()
+        gamepadController?.disconnectAll()
+        gamepadController?.stop()
+        gamepadController = null
         audioPlayer.stopAndRelease()
         decoder.destroy()
         ioExecutor.shutdown()

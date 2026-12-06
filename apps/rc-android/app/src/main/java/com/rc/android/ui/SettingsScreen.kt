@@ -12,6 +12,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,6 +79,7 @@ import com.rc.android.model.NetworkCheckLevel
 import com.rc.android.model.NetworkCheckPhase
 import com.rc.android.model.OwnRelay
 import com.rc.android.model.ThemeMode
+import com.rc.android.update.UpdatePhase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -103,7 +105,12 @@ fun SettingsScreen(
     lockOnDisconnectEnabled: Boolean,
     onSetLockOnDisconnectEnabled: (Boolean) -> Unit,
     version: String,
+    update: UpdatePhase,
     onCheckUpdate: () -> Unit,
+    onUpdateNow: () -> Unit,
+    onRetryUpdate: () -> Unit,
+    onInstall: () -> Unit,
+    onOpenReleaseNotes: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -229,7 +236,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAbout)
                 SettingsGroup {
-                    AboutRow(version, onCheckUpdate)
+                    AboutRow(version, update, onCheckUpdate, onUpdateNow, onRetryUpdate, onInstall, onOpenReleaseNotes)
                 }
                 Spacer(Modifier.height(24.dp))
             }
@@ -753,10 +760,43 @@ private fun levelColor(level: NetworkCheckLevel, c: RcColorPalette, neutral: Col
 @Composable
 private fun AboutRow(
     version: String,
+    phase: UpdatePhase,
     onCheck: () -> Unit,
+    onUpdateNow: () -> Unit,
+    onRetry: () -> Unit,
+    onInstall: () -> Unit,
+    onOpenReleaseNotes: () -> Unit = {},
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
+    val desc = when (phase) {
+        UpdatePhase.Idle -> s.updIdle
+        UpdatePhase.Checking -> s.updChecking
+        UpdatePhase.UpToDate -> s.updUpToDate
+        is UpdatePhase.Available -> {
+            val note = phase.m.notes.lineSequence().firstOrNull()?.trim().orEmpty()
+            if (note.isEmpty()) "${s.updFoundPrefix}${phase.m.version}" else "${s.updFoundPrefix}${phase.m.version} · $note"
+        }
+        is UpdatePhase.Downloading -> {
+            val mb = { b: Long -> "%.1f".format(b / 1e6) }
+            if (phase.total > 0) {
+                val pct = (phase.done * 100 / phase.total).coerceIn(0, 100)
+                if (s.isEn) {
+                    "${s.updDownloadingPrefix}${phase.m.version} · $pct% (${mb(phase.done)} / ${mb(phase.total)} MB)"
+                } else {
+                    "${s.updDownloadingPrefix}${phase.m.version} · $pct%（${mb(phase.done)} / ${mb(phase.total)} MB）"
+                }
+            } else {
+                if (s.isEn) {
+                    "${s.updDownloadingPrefix}${phase.m.version} (${mb(phase.done)} MB)…"
+                } else {
+                    "${s.updDownloadingPrefix}${phase.m.version}（${mb(phase.done)} MB）…"
+                }
+            }
+        }
+        is UpdatePhase.Ready -> "v${phase.m.version}${s.updReadySuffix}"
+        is UpdatePhase.Failed -> "${s.updFailedPrefix}${phase.message}"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -764,17 +804,36 @@ private fun AboutRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onOpenReleaseNotes,
+                ),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
             Text(text = "Remote Control Plus v$version", color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Text(
-                text = s.updIdle,
-                color = c.label2,
+                text = desc,
+                color = if (phase is UpdatePhase.Failed) c.redText else c.label2,
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
             )
         }
         Spacer(Modifier.width(10.dp))
-        PillButton(s.updCheckBtn, onClick = onCheck)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            when (phase) {
+                UpdatePhase.Idle -> PillButton(s.updCheckBtn, onClick = onCheck)
+                UpdatePhase.Checking -> PillButton(s.updCheckingBtn, enabled = false, onClick = {})
+                UpdatePhase.UpToDate -> PillButton(s.updRecheckBtn, onClick = onCheck)
+                is UpdatePhase.Available -> PillButton(s.updNowBtn, primary = true, onClick = onUpdateNow)
+                is UpdatePhase.Downloading -> PillButton(s.updUpdatingBtn, enabled = false, onClick = {})
+                is UpdatePhase.Ready -> PillButton(s.updInstallBtn, primary = true, onClick = onInstall)
+                is UpdatePhase.Failed -> PillButton(s.retry, onClick = onRetry)
+            }
+        }
     }
 }
 

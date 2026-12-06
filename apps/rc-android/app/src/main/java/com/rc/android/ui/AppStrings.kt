@@ -204,6 +204,7 @@ data class RcStrings(
     val fsRelayOnly: String,
     val fsStatsHud: String,
     val fsReturnHub: String,
+    // Fullscreen Control Center (P2 1+4)
 
     // Virtual Display & MainActivity
     val vdModalTitle: String,
@@ -302,7 +303,7 @@ val ZhRcStrings = RcStrings(
     pullToRefresh = "下拉刷新",
     releaseToRefresh = "松手刷新",
     scanningLan = "正在扫描局域网…",
-    availableComputers = "可用电脑",
+    availableComputers = "发现设备",
     offlineComputers = "离线",
     scanningLanEmpty = "正在扫描局域网内的电脑…",
     unitDevices = "台",
@@ -508,7 +509,7 @@ val EnRcStrings = RcStrings(
     pullToRefresh = "Pull to refresh",
     releaseToRefresh = "Release to refresh",
     scanningLan = "Scanning local network…",
-    availableComputers = "Computers",
+    availableComputers = "Discovered Devices",
     offlineComputers = "Offline",
     scanningLanEmpty = "Scanning for computers on LAN…",
     unitDevices = "",

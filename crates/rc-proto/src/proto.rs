@@ -5,7 +5,7 @@
 //! `u32 length` + `u8 type` + body, where length counts the type byte and body.
 //! Type numbers: 1-19 core, 20-29 clipboard, 30-39 cursor, 40-49 keyboard,
 //! 50-59 service mode, 60-69 meeting (on its own ALPN, see `meet`), 70-79 displays,
-//! 80-89 audio.
+//! 80-89 audio, 90-99 gamepad.
 
 use anyhow::{Result, bail};
 
@@ -551,6 +551,15 @@ pub enum Msg {
     /// Viewer -> host: whether to automatically lock the host workstation when this session disconnects (auto-accept devices only).
     SetLockOnDisconnect { on: bool },
     LegacyPlusPrivacyState { on: bool, error: String },
+    /// Viewer -> host: canonical XInput gamepad state snapshot (14-byte payload).
+    /// Tag 94: Plus already uses 90-92 for DisplayScale/Notice/VirtualDisplayScale.
+    GamepadState(GamepadState),
+    /// Host -> viewer: dual-motor vibration feedback (`0..=255`).
+    GamepadRumble { slot: u8, large_motor: u8, small_motor: u8 },
+    /// Viewer -> host: silently install the ViGEmBus virtual gamepad driver.
+    GamepadDriverInstall,
+    /// Host -> viewer: ViGEmBus driver state (`GDRIVER_*`) and error reason if failed.
+    GamepadDriverStatus { status: u8, error: String },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -581,6 +590,54 @@ pub const VDRIVER_NOT_INSTALLED: u8 = 0;
 pub const VDRIVER_INSTALLING: u8 = 1;
 pub const VDRIVER_INSTALLED: u8 = 2;
 pub const VDRIVER_FAILED: u8 = 3;
+
+pub const GDRIVER_NOT_INSTALLED: u8 = 0;
+pub const GDRIVER_INSTALLING: u8 = 1;
+pub const GDRIVER_INSTALLED: u8 = 2;
+pub const GDRIVER_FAILED: u8 = 3;
+
+/// Standard XInput button bitmask flags (matches Windows XInput & ViGEmBus `XButtons` 1:1).
+pub const GP_DPAD_UP: u16 = 0x0001;
+pub const GP_DPAD_DOWN: u16 = 0x0002;
+pub const GP_DPAD_LEFT: u16 = 0x0004;
+pub const GP_DPAD_RIGHT: u16 = 0x0008;
+pub const GP_START: u16 = 0x0010;
+pub const GP_BACK: u16 = 0x0020;
+pub const GP_LTHUMB: u16 = 0x0040;
+pub const GP_RTHUMB: u16 = 0x0080;
+pub const GP_LB: u16 = 0x0100;
+pub const GP_RB: u16 = 0x0200;
+pub const GP_GUIDE: u16 = 0x0400;
+pub const GP_A: u16 = 0x1000;
+pub const GP_B: u16 = 0x2000;
+pub const GP_X: u16 = 0x4000;
+pub const GP_Y: u16 = 0x8000;
+
+/// Maximum concurrent virtual XInput gamepad slots (`0..=3`).
+pub const MAX_GAMEPAD_SLOTS: usize = 4;
+
+/// Canonical XInput gamepad state snapshot (14 bytes on wire, big-endian).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamepadState {
+    /// Player slot `0..=3`.
+    pub slot: u8,
+    /// 4-bit mask of active slots (`1 << slot`). Host reconciles plug-in/unplug against this mask.
+    pub active_mask: u8,
+    /// Standard XInput button bitmask (`GP_*`).
+    pub buttons: u16,
+    /// Left trigger `0..=255`.
+    pub lt: u8,
+    /// Right trigger `0..=255`.
+    pub rt: u8,
+    /// Left stick X `-32768..=32767` (right positive).
+    pub lx: i16,
+    /// Left stick Y `-32768..=32767` (up positive, matching XInput).
+    pub ly: i16,
+    /// Right stick X `-32768..=32767` (right positive).
+    pub rx: i16,
+    /// Right stick Y `-32768..=32767` (up positive, matching XInput).
+    pub ry: i16,
+}
 
 struct W(Vec<u8>);
 
@@ -791,6 +848,11 @@ impl Msg {
             Msg::SetPrivacyScreen { .. } => 85,
             Msg::PrivacyScreenState { .. } => 86,
             Msg::SetLockOnDisconnect { .. } => 87,
+            // Gamepad tags 94-97: Plus already uses 90-92 for DisplayScale/Notice/VirtualDisplayScale.
+            Msg::GamepadState(_) => 94,
+            Msg::GamepadRumble { .. } => 95,
+            Msg::GamepadDriverInstall => 96,
+            Msg::GamepadDriverStatus { .. } => 97,
         }
     }
 
@@ -841,7 +903,7 @@ impl Msg {
             Msg::CursorPos { visible, x, y } => {
                 w.u8(*visible as u8).u16(*x).u16(*y);
             }
-            Msg::ReleaseAll | Msg::RequestKeyframe | Msg::SendSas | Msg::CursorHidden | Msg::VirtualDisplayDriverInstall => {}
+            Msg::ReleaseAll | Msg::RequestKeyframe | Msg::SendSas | Msg::CursorHidden | Msg::VirtualDisplayDriverInstall | Msg::GamepadDriverInstall => {}
             Msg::Ping { t_us } | Msg::Pong { t_us } => {
                 w.u64(*t_us);
             }
@@ -1012,6 +1074,25 @@ impl Msg {
             }
             Msg::Notice { message } => {
                 w.long_str(message);
+            }
+            Msg::GamepadState(g) => {
+                w.u8(g.slot.min((MAX_GAMEPAD_SLOTS - 1) as u8))
+                    .u8(g.active_mask & 0x0F)
+                    .u16(g.buttons)
+                    .u8(g.lt)
+                    .u8(g.rt)
+                    .u16(g.lx as u16)
+                    .u16(g.ly as u16)
+                    .u16(g.rx as u16)
+                    .u16(g.ry as u16);
+            }
+            Msg::GamepadRumble { slot, large_motor, small_motor } => {
+                w.u8((*slot).min((MAX_GAMEPAD_SLOTS - 1) as u8))
+                    .u8(*large_motor)
+                    .u8(*small_motor);
+            }
+            Msg::GamepadDriverStatus { status, error } => {
+                w.u8(*status).long_str(error);
             }
         }
         let len = (w.0.len() - 4) as u32;
@@ -1190,6 +1271,25 @@ impl Msg {
                 }
             }
             87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
+            // Gamepad tags 94-97 (Plus uses 90-92 for DisplayScale/Notice/VirtualDisplayScale).
+            94 => Msg::GamepadState(GamepadState {
+                slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
+                active_mask: r.u8()? & 0x0F,
+                buttons: r.u16()?,
+                lt: r.u8()?,
+                rt: r.u8()?,
+                lx: r.u16()? as i16,
+                ly: r.u16()? as i16,
+                rx: r.u16()? as i16,
+                ry: r.u16()? as i16,
+            }),
+            95 => Msg::GamepadRumble {
+                slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
+                large_motor: r.u8()?,
+                small_motor: r.u8()?,
+            },
+            96 => Msg::GamepadDriverInstall,
+            97 => Msg::GamepadDriverStatus { status: r.u8()?, error: r.long_str()? },
             t => bail!("unknown message type {t}"),
         })
     }

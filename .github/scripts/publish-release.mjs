@@ -11,11 +11,32 @@ const githubRepo = process.env.GITHUB_REPO || '';
 const cnbRepo = (process.env.CNB_REPO || '').trim();
 const signingKeyHex = (process.env.UPDATE_SIGNING_KEY || '').trim();
 const cnbToken = (process.env.CNB_TOKEN || '').trim();
-const notes = (process.env.NOTES || '').trim();
+const notesEnv = (process.env.NOTES || '').trim();
 
 function requireEnv(name, val) {
   if (!val) throw new Error(`Missing required env: ${name}`);
   return val;
+}
+
+// Upstream improvement: fall back to the tag's CHANGELOG.md section when NOTES is empty.
+function resolveReleaseNotes(rawTag, version) {
+  if (notesEnv) return notesEnv;
+  const keys = [rawTag, version].filter(Boolean);
+  if (keys.length === 0) return '';
+  try {
+    const changelogPath = path.resolve('CHANGELOG.md');
+    if (!fs.existsSync(changelogPath)) return '';
+    const md = fs.readFileSync(changelogPath, 'utf8');
+    for (const key of keys) {
+      const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`, 'm');
+      const m = md.match(re);
+      if (m) return m[1].trim();
+    }
+    return '';
+  } catch {
+    return '';
+  }
 }
 
 function buildManifest() {
@@ -25,6 +46,7 @@ function buildManifest() {
   requireEnv('UPDATE_SIGNING_KEY', signingKeyHex);
 
   const version = tag.replace(/^(?:plus-)?v/, '');
+  const notes = resolveReleaseNotes(tag, version);
   const buf = fs.readFileSync(exePath);
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 
