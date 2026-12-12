@@ -77,6 +77,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.SportsEsports
@@ -143,7 +144,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.rc.android.model.HINT_NO_DISPLAY
-import com.rc.android.model.HINT_LOCKED
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
@@ -187,6 +187,7 @@ fun HubScreen(
     onCloseVirtualDisplay: (String) -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
     onReconnect: () -> Unit,
+    onToggleOrientation: () -> Unit,
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
 ) {
@@ -486,6 +487,7 @@ fun HubScreen(
                         onSelectMonitor = onSelectMonitor,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                         onCloseVirtualDisplay = onCloseVirtualDisplay,
+                        onToggleOrientation = onToggleOrientation,
                         modifier = Modifier.align(Alignment.TopStart),
                     )
                 }
@@ -495,6 +497,7 @@ fun HubScreen(
                         state = state,
                         liveStats = liveStats,
                         onBackToDevices = onBackToDevices,
+                        onToggleOrientation = onToggleOrientation,
                     )
                     if (showSpacesPill) {
                         Box(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp), contentAlignment = Alignment.Center) {
@@ -777,6 +780,7 @@ private fun PortraitHubTopBar(
     state: RcUiState,
     liveStats: State<LiveStats>,
     onBackToDevices: () -> Unit,
+    onToggleOrientation: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -834,6 +838,18 @@ private fun PortraitHubTopBar(
             }
         }
 
+        LiquidNavCircleButton(
+            onClick = onToggleOrientation,
+            contentDescription = s.rotateScreen,
+            modifier = Modifier.align(Alignment.CenterEnd),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ScreenRotation,
+                contentDescription = null,
+                tint = c.label,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -850,6 +866,7 @@ private fun WideHubTopBar(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onToggleOrientation: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
@@ -916,22 +933,36 @@ private fun WideHubTopBar(
         }
 
         // Inline compact full-pill monitor switcher aligned over the left desktop video
-        if (showSpacesPill) {
-            MonitorSpacesPill(
-                monitors = state.monitors,
-                currentIndex = state.currentMonitorIndex,
-                canCreate = canCreateVirtual,
-                hotMonitorIndex = hotMonitorIndex,
-                onMonitorPillBounds = onMonitorPillBounds,
-                onSelect = onSelectMonitor,
-                onOpenCreate = onOpenCreateVirtualDisplay,
-                onCloseVirtual = onCloseVirtualDisplay,
-                modifier = Modifier.weight(1f, fill = false),
-            )
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (showSpacesPill) {
+                MonitorSpacesPill(
+                    monitors = state.monitors,
+                    currentIndex = state.currentMonitorIndex,
+                    canCreate = canCreateVirtual,
+                    hotMonitorIndex = hotMonitorIndex,
+                    onMonitorPillBounds = onMonitorPillBounds,
+                    onSelect = onSelectMonitor,
+                    onOpenCreate = onOpenCreateVirtualDisplay,
+                    onCloseVirtual = onCloseVirtualDisplay,
+                )
+            }
         }
 
-        Spacer(modifier = Modifier.weight(1f))
-
+        LiquidNavCircleButton(
+            onClick = onToggleOrientation,
+            contentDescription = s.rotateScreen,
+            size = if (compact) 34.dp else 36.dp,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ScreenRotation,
+                contentDescription = null,
+                tint = c.label,
+                modifier = Modifier.size(17.dp),
+            )
+        }
     }
 }
 
@@ -1617,11 +1648,7 @@ private fun HubLiveDesktop(
             }
 
             // Theme-aware frosted overlay (`.tv-over` in android.html: light bright frost / dark obsidian frost)
-            // A lock screen is still shown live by the service helper; it must
-            // not cover the preview. The hint is consumed for fingerprint
-            // auto-unlock instead.
-            val blockingHint = state.hintCode != 0 && state.hintCode != HINT_LOCKED
-            val showOverlay = !isLive || !state.hasFirstFrame || blockingHint
+            val showOverlay = !isLive || !state.hasFirstFrame || state.hintCode != 0
             val overBg = if (c.isDark) Color(0xD10C0D12) else Color(0xDBF4F6FB)
             val overInk = if (c.isDark) Color.White else Color(0xFF1D1D1F)
             val overPillBg = if (c.isDark) Color(0x24FFFFFF) else Color(0xE0FFFFFF)
@@ -1677,7 +1704,7 @@ private fun HubLiveDesktop(
                                         onInstallDriver = onInstallVirtualDisplayDriver,
                                         onOpenCreate = onOpenCreateVirtualDisplay,
                                     )
-                                } else if (blockingHint) {
+                                } else if (state.hintCode != 0) {
                                     Text(
                                         text = state.hintMessage,
                                         color = c.warnText,

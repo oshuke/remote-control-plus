@@ -133,12 +133,14 @@ remote-control ui tree laptop --hwnd 12345              # Inspect UI tree and dr
 |---|---|
 | `remote-control` | Open the lobby window |
 | `devices` | List devices and online status (`--json`) |
+| `code` | Print a one-time connection code `rc1…` (`--json`); add `--batch` on a controller to issue a reusable batch enrollment code (`--ttl` / `--max-devices` / `--revoke`) |
 | `shell <device>` | Interactive remote PowerShell |
 | `exec <device> "<command>"` | Run a remote command (`--shell`, `--stdin`, `-f`, `--timeout`, `--detach`, `--admin`) |
 | `cp <from> <to>` | Copy files/folders (`--exclude`, `--max-size`, `device:path` for remote side) |
 | `windows <device>` | List remote windows (`--filter`, `--wait`, `--json`) |
 | `shot <device> [out]` | Capture remote screen (JPEG by default; `--hwnd`, `--monitor`, `--region`, `--vdisplay`, `--format`) |
 | `ui <action> <device>` | Drive remote GUI (`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`) |
+| `deploy --config <file>` | Provision settings and install the service from `deploy.toml` |
 | `set <setting> <value> …` | Change settings, see [section 6](#6-command-line-setup--batch-deployment) |
 | `install-service` / `uninstall-service` | Install / remove background service (admin) |
 | `service-status` | Show background service status |
@@ -172,48 +174,45 @@ volumes:
 
 ### 6. Command-Line Setup & Batch Deployment
 
-Supports one-click provisioning via `deploy.toml`, remote config updates, and remote self-updates (the Fleet panel in Settings is hidden by default — run `remote-control set fleet on` to show it).
+Supports zero-prompt batch enrollment, remote config / relay updates, and one-click fleet upgrades.
+
+- **GUI (share to run on target PCs)**: Enable the Fleet panel on your controller with `remote-control set fleet on`, then export `deploy.toml` (or copy the PowerShell command) and run it on target PCs to install the service and auto-enroll with zero prompts on either side.
+- **CLI deployment**:
 
 ```powershell
-remote-control deploy --config .\deploy.toml             # One-click deploy & install service from config
-remote-control set relay rcr1… public off host-only on   # Join private relay, disable public assist, host only
-remote-control set allow <controller-id-or-rc1-code>     # Authorize controller for auto-accept (repeatable)
-remote-control set relay rcr1A… relay rcr1B…             # Multiple relays with auto-selection
-remote-control install-service                           # Install background service (admin)
+# Controller: issue a reusable batch code rcb1… (default 24h / 50 devices; revoke anytime with --revoke)
+remote-control code --batch
+
+# Host: configure and install the background service (omit relay rcr1… on LAN-only setups)
+remote-control set relay rcr1… public off host-only on allow <batch-code>
+remote-control install-service
 ```
+
+> Batch enrollment is **one-way** (the controller can connect, change config, and upgrade without prompts; hosts cannot control the controller). Exclude `%APPDATA%\remote-control\device.key` when capturing golden OS images.
 
 <details>
 <summary>All <code>set</code> options &amp; batch <code>deploy.bat</code> template</summary>
 
 | Setting | Value | In the window / Notes |
 |---|---|---|
-| `relay` | relay code `rcr1…` | Private Relays |
-| `allow` | 64-char hex device ID or `rc1…` code | Authorize controller as "My PC" (auto-accept); repeatable, hot-reloaded without restarting the service |
+| `relay` | relay code `rcr1…` | Private Relays (repeatable, auto-selects best route) |
+| `allow` | `rcb1…` / `rc1…` / 64-char device ID | Recommend `rcb1…` batch code (auto-adds to controller across LAN/WAN); device ID only enables local auto-accept |
 | `revoke` | device ID or `rc1…` code | Revoke controller authorization and disconnect active sessions |
 | `public` / `lan` | `on` / `off` | Public Relay Assist / LAN Discovery |
 | `name` | name (`""` for computer name) | Device Name |
 | `language` | `auto` / `zh` / `en` | Language |
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
-| `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
+| `host-only` | `on` / `off` | Host Only (hides controller UI) |
 | `fleet` | `on` / `off` | Show / hide Fleet & remote-config UI in Settings |
 | `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (on by default, requires service) |
 
-> Copy your controller's 64-char Device ID under **Settings → This Device → Device ID** (PC or Android), run `remote-control id` on the controller PC, or pass its `rc1…` connection code.
-
-Place `deploy.bat` next to `remote-control.exe` (**Run as administrator** if installing the service):
+Place `deploy.bat` next to `remote-control.exe` (**Run as administrator**):
 
 ```bat
 @echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <controller-id-or-rc1-code>
+"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <batch-code>
 "%~dp0remote-control.exe" install-service
 pause
-```
-
-To authorize additional ops machines or revoke an old one later (live, no service restart needed):
-
-```powershell
-remote-control set allow <second-controller-id-or-rc1-code>
-remote-control set revoke <old-controller-id>
 ```
 
 </details>
@@ -234,4 +233,12 @@ Download Plus from the [Plus releases page](https://github.com/oshuke/remote-con
 ## Updating & License
 
 - Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
-- Licensed under AGPL-3.0, see [LICENSE](LICENSE).
+- Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers**: [Peteroooooooo](https://github.com/Peteroooooooo)
+- **Approvers**: [Peteroooooooo](https://github.com/Peteroooooooo)
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.

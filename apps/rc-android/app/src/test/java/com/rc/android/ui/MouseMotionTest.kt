@@ -73,8 +73,8 @@ class MouseMotionTest {
 
     @Test
     fun pointerMappingRespectsLetterboxAndCurrentZoom() {
-        assertNull(mapScreenToStream(Offset(50f, 300f), 1000f, 600f, 800, 800, 1f, 0f, 0f, clampToStream = false))
+        assertNull(mapScreenToStream(Offset(50f, 300f), 1000f, 600f, 800, 800, 1f, 0f, 0f, clamp = false))
         assertEquals(0f to 0.5f, mapScreenToStream(Offset(50f, 300f), 1000f, 600f, 800, 800, 1f, 0f, 0f))
-        assertEquals(0.375f to 0.5f, mapScreenToStream(Offset(450f, 300f), 1000f, 600f, 800, 800, 2f, 100f, 0f, clampToStream = false))
+        assertEquals(0.375f to 0.5f, mapScreenToStream(Offset(450f, 300f), 1000f, 600f, 800, 800, 2f, 100f, 0f, clamp = false))
     }
 }

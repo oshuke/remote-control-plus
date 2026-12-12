@@ -29,8 +29,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --locked -p rc-ident -p rc-stream -p remote-control update::tests
+      - name: Test identity and stream crates
+        run: cargo test --locked -p rc-ident -p rc-stream
+
+      - name: Test Windows updater
+        run: cargo test --locked -p remote-control --bin remote-control update::tests
 
       - name: Build remote-control-plus.exe
         env:
@@ -162,6 +165,7 @@ jobs:
             dist/remote-control-plus.apk
             dist/latest-plus.json
           generate_release_notes: true
+          make_latest: "true"
 
       - name: Sync release to CNB
         env:

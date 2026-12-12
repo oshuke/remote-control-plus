@@ -2,7 +2,29 @@ package com.rc.android.model
 
 import androidx.compose.ui.graphics.ImageBitmap
 import java.util.Locale
-import kotlin.math.roundToInt
+enum class ScreenOrientationPolicy {
+    FollowDevice,
+    Landscape,
+}
+
+/** Which orientation policy a layer asks for. */
+fun orientationPolicyForLayer(layer: AppLayer): ScreenOrientationPolicy = when (layer) {
+    AppLayer.Devices -> ScreenOrientationPolicy.FollowDevice
+    AppLayer.Hub, AppLayer.Fullscreen -> ScreenOrientationPolicy.Landscape
+}
+
+data class DeviceHomeSnapshot(
+    val preview: ImageBitmap? = null,
+    val runningApps: List<RunningWindowItem> = emptyList(),
+    val appIcons: Map<String, ImageBitmap> = emptyMap(),
+)
+
+const val VDISP_KIND_SESSION = 4
+
+const val HINT_UAC = 2
+
+const val HINT_LOCKED = 3
+
 
 enum class AppLayer {
     Devices,
@@ -10,24 +32,32 @@ enum class AppLayer {
     Fullscreen,
 }
 
-/**
- * The device list follows the hardware orientation; the remote-desktop layers
- * (Hub preview and Fullscreen) are always landscape so the PC aspect ratio and
- * the on-screen controls match the desktop experience.
- */
-enum class ScreenOrientationPolicy {
-    FollowDevice,
-    Landscape,
+enum class TouchMode(val prefValue: String) {
+    Trackpad("trackpad"),
+    Direct("direct"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): TouchMode = when (raw) {
+            "direct" -> Direct
+            else -> Trackpad
+        }
+    }
 }
 
-fun orientationPolicyForLayer(layer: AppLayer): ScreenOrientationPolicy = when (layer) {
-    AppLayer.Devices -> ScreenOrientationPolicy.FollowDevice
-    AppLayer.Hub, AppLayer.Fullscreen -> ScreenOrientationPolicy.Landscape
-}
+enum class FullscreenOrientation(val prefValue: String) {
+    Auto("auto"),
+    Landscape("landscape"),
+    Portrait("portrait"),
+    ;
 
-enum class TouchMode {
-    Direct,
-    Trackpad,
+    companion object {
+        fun fromPref(raw: String?): FullscreenOrientation = when (raw) {
+            "landscape" -> Landscape
+            "portrait" -> Portrait
+            else -> Auto
+        }
+    }
 }
 
 enum class ThemeMode(val prefValue: String) {
@@ -112,17 +142,10 @@ data class DeviceItem(
         }
 }
 
-data class DeviceHomeSnapshot(
-    val preview: ImageBitmap? = null,
-    val runningApps: List<RunningWindowItem> = emptyList(),
-    val appIcons: Map<String, ImageBitmap> = emptyMap(),
-)
-
 const val VDISP_KIND_NONE = 0
 const val VDISP_KIND_PERSISTENT = 1
 const val VDISP_KIND_TEMP = 2
 const val VDISP_KIND_AUTO = 3
-const val VDISP_KIND_SESSION = 4
 
 const val VDRIVER_NOT_INSTALLED = 0
 const val VDRIVER_INSTALLING = 1
@@ -165,8 +188,6 @@ data class GamepadState(
 )
 
 const val HINT_NO_DISPLAY = 1
-const val HINT_UAC = 2
-const val HINT_LOCKED = 3
 const val HINT_RDP = 4
 const val MAX_VIRTUAL_DISPLAYS = 4
 
@@ -184,7 +205,11 @@ data class MonitorInfo(
     val isVirtual: Boolean = false,
     val kind: Int = VDISP_KIND_NONE,
     val slot: Int = 0,
+    val dpiPercent: Int = 0,
+    val dpiSteps: List<Int> = emptyList(),
 ) {
+    val scaleLabel: String get() = if (dpiPercent > 0) " · $dpiPercent%" else ""
+
     val displayTitle: String
         get() = when {
             isVirtual -> if (slot > 0) "虚拟屏 $slot" else "虚拟屏 ${index + 1}"
@@ -197,7 +222,6 @@ data class MonitorInfo(
             VDISP_KIND_PERSISTENT -> "常驻"
             VDISP_KIND_TEMP -> "临时"
             VDISP_KIND_AUTO -> "自动"
-            VDISP_KIND_SESSION -> "会话"
             else -> ""
         }
 
@@ -262,7 +286,10 @@ data class HostCursor(
     val visible: Boolean = false,
     val normX: Float = 0.5f,
     val normY: Float = 0.5f,
-)
+) {
+    internal constructor(visible: Boolean, x: Int, y: Int) :
+        this(visible, x.coerceIn(0, 65535) / 65535f, y.coerceIn(0, 65535) / 65535f)
+}
 
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
@@ -330,6 +357,8 @@ data class VdisplayPref(
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
     val lockOnDisconnect: Boolean = false,
+    val rememberMonitorDpi: Boolean = false,
+    val monitorDpi: Map<String, Int> = emptyMap(),
 )
 
 data class PhoneDisplaySpec(
@@ -339,30 +368,15 @@ data class PhoneDisplaySpec(
 )
 
 fun normalizePhoneDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneDisplaySpec {
-    val rawW = screenW.coerceAtLeast(1)
-    val rawH = screenH.coerceAtLeast(1)
-    val long = maxOf(rawW, rawH).toDouble()
-    val short = minOf(rawW, rawH).toDouble()
-    val scaleMin = maxOf(1280.0 / long, 720.0 / short)
-    val scaleMax = minOf(3840.0 / long, 2160.0 / short)
-    // Normal phone/tablet aspect ratios can always satisfy both side ranges. An
-    // extreme desktop-like ratio cannot, so keep the old 16:9 fallback.
-    val (w, h) = if (rawW >= 480 && rawH >= 480 && scaleMin <= scaleMax) {
-        val scale = 1.0.coerceIn(scaleMin, scaleMax)
-        ((rawW * scale).roundToInt() and 1.inv()) to
-            ((rawH * scale).roundToInt() and 1.inv())
+    val long = maxOf(screenW, screenH)
+    val short = minOf(screenW, screenH)
+    val (w, h) = if (long >= 640 && short >= 480) {
+        (long.coerceIn(1280, 3840) and 1.inv()) to (short.coerceIn(720, 2160) and 1.inv())
     } else {
         1920 to 1080
     }
     val hz = if (screenHz >= 60) screenHz.coerceIn(60, 240) else 60
     return PhoneDisplaySpec(width = w, height = h, hz = hz)
-}
-
-/** Remote sessions always run landscape, even when the phone was held upright on connect. */
-fun normalizeLandscapeDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneDisplaySpec {
-    val w = screenW.coerceAtLeast(1)
-    val h = screenH.coerceAtLeast(1)
-    return normalizePhoneDisplaySpec(maxOf(w, h), minOf(w, h), screenHz)
 }
 
 /** The host's rule (`vdisplay::validate_spec`): long side 1280–3840, short side 720–2160, either orientation. */
@@ -414,23 +428,19 @@ data class RcUiState(
     val ownRelayCount: Int = 0,
     val ownRelays: List<OwnRelay> = emptyList(),
     val devices: List<DeviceItem> = emptyList(),
+    /** 设备列表里每台设备的桌面缩略图与运行中的应用。 */
     val deviceHomeSnapshots: Map<String, DeviceHomeSnapshot> = emptyMap(),
+    /** 外设三态：检测到外接鼠标 / 触控板 / 键盘。 */
     val externalMouseAvailable: Boolean = false,
     val externalTouchpadAvailable: Boolean = false,
     val externalKeyboardAvailable: Boolean = false,
     val activeDevice: DeviceItem? = null,
     val sessionPhase: SessionPhase = SessionPhase.Idle,
+    /** 会话仍在后台但用户已临时离开设备列表。 */
     val temporarilyAway: Boolean = false,
     val sessionMessage: String = "",
     val streamMeta: StreamMeta = StreamMeta(),
     val quality: QualityPrefs = QualityPrefs(),
-    val privacyScreenEnabled: Boolean = false,
-    val lockOnDisconnectEnabled: Boolean = true,
-    val fingerprintUnlockEnabled: Boolean = false,
-    val fingerprintUnlockPrompt: Boolean = false,
-    val fingerprintPasswordReady: Boolean = false,
-    val fingerprintConfiguredDeviceIds: Set<String> = emptySet(),
-    val fingerprintSetupRequest: Long = 0L,
     val audio: AudioState = AudioState(),
     val monitors: List<MonitorInfo> = emptyList(),
     val currentMonitorIndex: Int = 0,
@@ -447,7 +457,22 @@ data class RcUiState(
     val privacyScreen: Boolean = false,
     val privacyAllowed: Boolean = true,
     val pendingPrivacy: Boolean? = null,
+    /** 全局默认：新会话是否自动开启隐私屏。 */
+    val privacyScreenEnabled: Boolean = false,
+    /** 全局默认：断线后是否自动锁定电脑。 */
+    val lockOnDisconnectEnabled: Boolean = true,
+    /** 指纹解锁总开关。 */
+    val fingerprintUnlockEnabled: Boolean = false,
+    /** 需要弹出指纹解锁提示。 */
+    val fingerprintUnlockPrompt: Boolean = false,
+    /** 本机已保存口令，可用于指纹校验。 */
+    val fingerprintPasswordReady: Boolean = false,
+    /** 已配置解锁口令的设备 id 集合。 */
+    val fingerprintConfiguredDeviceIds: Set<String> = emptySet(),
+    /** 自增计数，触发设置解锁口令的流程。 */
+    val fingerprintSetupRequest: Long = 0L,
     val vdisplayPref: VdisplayPref = VdisplayPref(),
+    val sessionMonitorDpi: Map<String, Int> = emptyMap(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
     val createDisplayOpen: Boolean = false,
     val createDisplayForNoDisplay: Boolean = false,
@@ -460,11 +485,15 @@ data class RcUiState(
     val pasteFeedback: PasteFeedback? = null,
     val pasteBusy: Boolean = false,
     val hasFirstFrame: Boolean = false,
-    val touchMode: TouchMode = TouchMode.Direct,
+    val touchMode: TouchMode = TouchMode.Trackpad,
+    val nativeMultiTouch: Boolean = false,
+    val hostSupportsMultiTouch: Boolean = false,
+    val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val remoteRelativeMouse: Boolean = false,
     val toastMessage: String? = null,
     val initError: String? = null,
     /** Name computers see; empty [customName] means the phone model ([modelName]). */
@@ -474,6 +503,11 @@ data class RcUiState(
     val appLanguage: AppLanguage = AppLanguage.System,
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 ) {
+    val dpiMonitor: MonitorInfo?
+        get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
+            sessionPhase == SessionPhase.Connected && it.id.isNotEmpty() && it.dpiSteps.isNotEmpty()
+        }
+
     /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
     fun withoutSession(): RcUiState = copy(
         layer = AppLayer.Devices,
@@ -497,6 +531,7 @@ data class RcUiState(
         privacyAllowed = true,
         pendingPrivacy = null,
         vdisplayPref = VdisplayPref(),
+        sessionMonitorDpi = emptyMap(),
         createDisplayOpen = false,
         createDisplayForNoDisplay = false,
         noDisplayDismissed = false,
@@ -506,10 +541,14 @@ data class RcUiState(
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
-        touchMode = TouchMode.Direct,
+        hostSupportsMultiTouch = false,
+        // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
+        // while clearing per-host quality overrides until the next device connects.
+        quality = QualityPrefs(showStatsHud = quality.showStatsHud),
         cursorGlyphs = emptyMap(),
         currentCursorId = 0,
         cursorVisible = true,
         cursorMetaKind = 0,
+        remoteRelativeMouse = false,
     )
 }

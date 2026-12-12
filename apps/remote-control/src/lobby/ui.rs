@@ -38,6 +38,118 @@ use crate::{
     theme::{self, ThemePref},
 };
 
+enum RemoteUpdateReply<'a> {
+    Updating(&'a str, Option<&'a str>),
+    UpToDate(&'a str),
+    Unknown,
+}
+
+fn remote_update_reply(body: &str) -> RemoteUpdateReply<'_> {
+    let mut fields = body.trim().split('\t');
+    let (kind, version, attempt) = (fields.next(), fields.next().unwrap_or("").trim(), fields.next());
+    if version.is_empty() || fields.next().is_some() {
+        return RemoteUpdateReply::Unknown;
+    }
+    match (kind, attempt) {
+        (Some("updating"), None) => RemoteUpdateReply::Updating(version, None),
+        (Some("updating"), Some(id)) if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            RemoteUpdateReply::Updating(version, Some(id))
+        }
+        (Some("up_to_date"), None) => RemoteUpdateReply::UpToDate(version),
+        _ => RemoteUpdateReply::Unknown,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteVerifyOutcome {
+    Updated,
+    Failed { running: Option<String>, reason: String },
+    Unconfirmed { running: Option<String> },
+}
+
+fn parse_config_field<'a>(config: &'a str, key: &str) -> Option<&'a str> {
+    config.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then(|| v.trim())
+    })
+}
+
+fn inspect_remote_update_config(config: &str, target: &str, attempt: &str) -> RemoteVerifyOutcome {
+    let target = target.trim().trim_start_matches('v');
+    let running = parse_config_field(config, "version")
+        .map(|v| v.trim_start_matches('v').to_string())
+        .filter(|v| !v.is_empty());
+    let upd_target = parse_config_field(config, "update_target").map(|v| v.trim_start_matches('v'));
+    if upd_target == Some(target) && parse_config_field(config, "update_attempt") == Some(attempt) {
+        match parse_config_field(config, "update_status") {
+            Some("ok") if running.as_deref() == Some(target) => return RemoteVerifyOutcome::Updated,
+            Some("rolled_back" | "failed") => {
+                let reason = parse_config_field(config, "update_error").unwrap_or("").to_string();
+                return RemoteVerifyOutcome::Failed { running, reason };
+            }
+            _ => {}
+        }
+    }
+    RemoteVerifyOutcome::Unconfirmed { running }
+}
+
+fn verify_remote_versions(
+    backend: &Backend,
+    pending: &mut Vec<(EndpointId, String, String)>,
+) -> Vec<(EndpointId, RemoteVerifyOutcome)> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut outcomes: Vec<(EndpointId, RemoteVerifyOutcome)> = Vec::new();
+    let mut last_running: std::collections::HashMap<EndpointId, String> = std::collections::HashMap::new();
+    while !pending.is_empty() && Instant::now() < deadline {
+        let mut still_pending = Vec::new();
+        for (id, version, attempt) in pending.drain(..) {
+            if Instant::now() >= deadline {
+                still_pending.push((id, version, attempt));
+                continue;
+            }
+            match backend.request(&format!("admin-get-config\t{id}")) {
+                Ok(config) => match inspect_remote_update_config(&config, &version, &attempt) {
+                    RemoteVerifyOutcome::Updated => outcomes.push((id, RemoteVerifyOutcome::Updated)),
+                    failed @ RemoteVerifyOutcome::Failed { .. } => outcomes.push((id, failed)),
+                    RemoteVerifyOutcome::Unconfirmed { running } => {
+                        if let Some(r) = running {
+                            last_running.insert(id, r);
+                        }
+                        still_pending.push((id, version, attempt));
+                    }
+                },
+                Err(_) => still_pending.push((id, version, attempt)),
+            }
+        }
+        *pending = still_pending;
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+    for (id, _, _) in pending.iter() {
+        outcomes.push((*id, RemoteVerifyOutcome::Unconfirmed { running: last_running.remove(id) }));
+    }
+    outcomes
+}
+
+#[cfg(test)]
+#[test]
+fn remote_update_requires_matching_receipt_and_running_version() {
+    let attempt = "ff34ff34ff34ff34ff34ff34ff34ff34";
+    assert!(matches!(remote_update_reply("updating\t1.2.9"), RemoteUpdateReply::Updating("1.2.9", None)));
+    assert!(matches!(remote_update_reply(&format!("updating\t1.2.9\t{attempt}")), RemoteUpdateReply::Updating("1.2.9", Some(id)) if id == attempt));
+    assert!(matches!(remote_update_reply("up_to_date\t1.2.9"), RemoteUpdateReply::UpToDate("1.2.9")));
+    assert!(matches!(remote_update_reply("unknown\tclosed"), RemoteUpdateReply::Unknown));
+    let cfg = |running: &str, id: &str, status: &str| {
+        format!("version={running}\nupdate_target=1.2.9\nupdate_attempt={id}\nupdate_status={status}\n")
+    };
+    for response in ["version=1.2.9\n".into(), cfg("1.2.9", "prior", "ok"), cfg("1.2.8", "prior", "rolled_back"), cfg("1.2.8", attempt, "ok")] {
+        assert!(matches!(inspect_remote_update_config(&response, "v1.2.9", attempt), RemoteVerifyOutcome::Unconfirmed { .. }));
+    }
+    assert_eq!(inspect_remote_update_config(&cfg("1.2.9", attempt, "ok"), "1.2.9", attempt), RemoteVerifyOutcome::Updated);
+    assert!(matches!(inspect_remote_update_config(&cfg("1.2.8", attempt, "rolled_back"), "1.2.9", attempt), RemoteVerifyOutcome::Failed { .. }));
+}
+
 const fn hex(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
@@ -535,6 +647,125 @@ impl NetCheck {
     }
 }
 
+
+#[derive(Clone, Default)]
+enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::Manifest),
+    Downloading {
+        version: String,
+        done: u64,
+        total: Option<u64>,
+    },
+    ReadyToApply(std::path::PathBuf, String),
+    Error(String),
+}
+
+#[derive(Clone, Default)]
+struct SelfUpdate {
+    state: Arc<Mutex<UpdatePhase>>,
+}
+
+impl SelfUpdate {
+    fn snapshot(&self) -> UpdatePhase {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn take_ready(&self) -> Option<(std::path::PathBuf, String)> {
+        let mut s = self.state.lock().unwrap();
+        if let UpdatePhase::ReadyToApply(path, ver) = &*s {
+            let out = (path.clone(), ver.clone());
+            *s = UpdatePhase::Idle;
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn fail(&self, msg: String) {
+        *self.state.lock().unwrap() = UpdatePhase::Error(msg);
+    }
+
+    fn handle_spawn(&self, ctx: &egui::Context, result: std::io::Result<std::thread::JoinHandle<()>>) {
+        if let Err(err) = result {
+            self.fail(err.to_string());
+            ctx.request_repaint();
+        }
+    }
+
+    fn start_check(&self, ctx: &egui::Context) {
+        if super::backend::PREVIEW {
+            self.fail(tr("预览版不检查更新", "The preview does not check for updates").into());
+            ctx.request_repaint();
+            return;
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if matches!(*s, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..)) {
+                return;
+            }
+            *s = UpdatePhase::Checking;
+        }
+        ctx.request_repaint();
+        let state = self.state.clone();
+        let worker_ctx = ctx.clone();
+        let result = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+            let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => match rt.block_on(crate::update::check()) {
+                    Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate,
+                    Ok(crate::update::CheckResult::Available(m)) => UpdatePhase::Available(m),
+                    Err(e) => UpdatePhase::Error(format!("{e:#}")),
+                },
+                Err(e) => UpdatePhase::Error(format!("{e:#}")),
+            };
+            *state.lock().unwrap() = next;
+            worker_ctx.request_repaint();
+        });
+        self.handle_spawn(ctx, result);
+    }
+
+    fn start_download(&self, ctx: &egui::Context, manifest: crate::update::Manifest) {
+        let version = manifest.version.trim().trim_start_matches('v').to_string();
+        {
+            let mut s = self.state.lock().unwrap();
+            if matches!(*s, UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..)) {
+                return;
+            }
+            *s = UpdatePhase::Downloading { version: version.clone(), done: 0, total: None };
+        }
+        ctx.request_repaint();
+        let state = self.state.clone();
+        let worker_ctx = ctx.clone();
+        let result = std::thread::Builder::new().name("update-dl".into()).spawn(move || {
+            let mut last_repaint = Instant::now();
+            let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => match rt.block_on(crate::update::download_and_stage(&manifest, |done, total| {
+                    *state.lock().unwrap() = UpdatePhase::Downloading {
+                        version: version.clone(),
+                        done,
+                        total,
+                    };
+                    if last_repaint.elapsed() >= Duration::from_millis(80) || Some(done) == total {
+                        last_repaint = Instant::now();
+                        worker_ctx.request_repaint();
+                    }
+                })) {
+                    Ok(path) => UpdatePhase::ReadyToApply(path, version.clone()),
+                    Err(e) => UpdatePhase::Error(format!("{e:#}")),
+                },
+                Err(e) => UpdatePhase::Error(format!("{e:#}")),
+            };
+            *state.lock().unwrap() = next;
+            worker_ctx.request_repaint();
+        });
+        self.handle_spawn(ctx, result);
+    }
+}
+
+
 struct RemoteConfigModal {
     id: EndpointId,
     name: String,
@@ -555,9 +786,18 @@ struct RemoteConfigModal {
 }
 
 enum RemoteAdminEvent {
-    ConfigLoaded { id: EndpointId, result: Result<String, String> },
-    ConfigSaved { id: EndpointId, result: Result<String, String> },
+    ConfigLoaded { id: EndpointId, generation: u64, result: Result<String, String> },
+    ConfigSaved { id: EndpointId, generation: u64, result: Result<String, String> },
     Toast { tone: Tone, text: String },
+}
+
+impl RemoteAdminEvent {
+    fn is_current(&self, open_generation: u64) -> bool {
+        match self {
+            Self::ConfigLoaded { generation, .. } | Self::ConfigSaved { generation, .. } => *generation == open_generation,
+            Self::Toast { .. } => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -599,6 +839,7 @@ pub struct App {
     cards: Cards,
     /// 「以后」 on the banner saying so, until the window closes.
     update_later: bool,
+    self_update: SelfUpdate,
     /// 「不再提示」 on the Windows transparency-effects banner (also persisted in settings).
     trans_tip_dismissed: bool,
     renaming: Option<(EndpointId, String)>,
@@ -634,6 +875,7 @@ pub struct App {
     theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     hosting_active: bool,
     remote_cfg: Option<RemoteConfigModal>,
+    remote_cfg_generation: u64,
     admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
     deploy_opts: DeployExportOpts,
 }
@@ -672,6 +914,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 adding_relay: false,
                 relay_paste: String::new(),
                 update_later: false,
+                self_update: SelfUpdate::default(),
                 trans_tip_dismissed: false,
                 relay_probe_at: None,
                 page_anim: None,
@@ -695,6 +938,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 theme_save_due: None,
                 hosting_active: false,
                 remote_cfg: None,
+                remote_cfg_generation: 0,
                 admin_events: Arc::new(Mutex::new(Vec::new())),
                 deploy_opts: DeployExportOpts::default(),
             }
@@ -2871,25 +3115,37 @@ fn chrome_titlebar(ui: &mut egui::Ui) {
             p.rect_filled(rect, 0.0, fill.gamma_multiply(t));
         }
         let color = pal().text2.lerp_to_gamma(on, t);
-        // The demo's 16-unit glyphs drawn 11 points wide.
-        let k = if b == host::CaptionBtn::Max && maxed { 11.0 / 16.0 * 0.85 } else { 11.0 / 16.0 };
+        // Windows 11 caption glyphs (~10pt wide, 1.1pt stroke) matching the viewer toolbar.
         let c = rect.center();
-        let at = |x: f32, y: f32| c + vec2((x - 8.0) * k, (y - 8.0) * k);
-        let stroke = Stroke::new(1.3 * k, color);
-        // Round caps, as the SVG has them.
-        let cap = 0.65 * k;
+        let s = 4.8;
+        let stroke = Stroke::new(1.1, color);
         match b {
             host::CaptionBtn::Min => {
-                p.line_segment([at(3.0, 8.0) - vec2(cap, 0.0), at(13.0, 8.0) + vec2(cap, 0.0)], stroke);
+                p.line_segment([c - vec2(s, 0.0), c + vec2(s, 0.0)], stroke);
+            }
+            host::CaptionBtn::Max if maxed => {
+                // Overlapping double-square restore icon: 8x8 front square + 2pt offset back L.
+                let o = 2.0;
+                let front = Rect::from_min_max(c + vec2(-s, -s + o), c + vec2(s - o, s));
+                p.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+                p.add(egui::Shape::line(
+                    vec![
+                        c + vec2(-s + o, -s + o),
+                        c + vec2(-s + o, -s),
+                        c + vec2(s, -s),
+                        c + vec2(s, s - o),
+                        c + vec2(s - o, s - o),
+                    ],
+                    stroke,
+                ));
             }
             host::CaptionBtn::Max => {
-                let sq = Rect::from_min_max(at(3.0, 3.0), at(13.0, 13.0));
-                p.rect_stroke(sq, 0.8 * k, stroke, StrokeKind::Middle);
+                let sq = Rect::from_center_size(c, vec2(s * 2.0, s * 2.0));
+                p.rect_stroke(sq, 1.2, stroke, StrokeKind::Middle);
             }
             host::CaptionBtn::Close => {
-                let d = vec2(cap, cap) * std::f32::consts::FRAC_1_SQRT_2;
-                p.line_segment([at(3.5, 3.5) - d, at(12.5, 12.5) + d], stroke);
-                p.line_segment([at(12.5, 3.5) + vec2(d.x, -d.y), at(3.5, 12.5) - vec2(d.x, -d.y)], stroke);
+                p.line_segment([c + vec2(-s, -s), c + vec2(s, s)], stroke);
+                p.line_segment([c + vec2(s, -s), c + vec2(-s, s)], stroke);
             }
         }
     }
@@ -2973,10 +3229,18 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
             } else {
                 format!(" · v{}", d.version)
             };
-            let label = if is_en() {
-                format!("Online · {:.0} ms{way}{ver}", rtt_ms.max(1.0))
+            // This is the lobby's device connection, not the viewer's media link.
+            // A missing selected path or zero sample means no RTT is available yet.
+            let online = tr("在线", "Online");
+            let link = tr("设备连接", "Device link");
+            let label = if matches!(path, PathKind::None) {
+                format!("{online} · {}{ver}", tr("设备连接路径待确认", "Device link: path pending"))
+            } else if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+                format!("{online} · {}{way}{ver}", tr("设备连接延迟待测", "Device link: latency pending"))
+            } else if rtt_ms < 1.0 {
+                format!("{online} · {link} <1 ms{way}{ver}")
             } else {
-                format!("在线 · {:.0} ms{way}{ver}", rtt_ms.max(1.0))
+                format!("{online} · {link} {rtt_ms:.0} ms{way}{ver}")
             };
             (label, pal().text3, false)
         }
@@ -3875,9 +4139,12 @@ impl host::LobbyApp for App {
             .map(|mut evs| evs.drain(..).collect())
             .unwrap_or_default();
         for ev in drained {
+            if !ev.is_current(self.remote_cfg_generation) {
+                continue;
+            }
             match ev {
                 RemoteAdminEvent::Toast { tone, text } => self.toast(tone, text),
-                RemoteAdminEvent::ConfigLoaded { id, result } => {
+                RemoteAdminEvent::ConfigLoaded { id, result, .. } => {
                     if let Some(m) = self.remote_cfg.as_mut().filter(|m| m.id == id) {
                         m.loading = false;
                         match result {
@@ -3906,7 +4173,7 @@ impl host::LobbyApp for App {
                         }
                     }
                 }
-                RemoteAdminEvent::ConfigSaved { id, result } => {
+                RemoteAdminEvent::ConfigSaved { id, result, .. } => {
                     if let Some(m) = self.remote_cfg.as_mut().filter(|m| m.id == id) {
                         m.saving = false;
                         match result {
@@ -3926,6 +4193,33 @@ impl host::LobbyApp for App {
                 }
             }
         }
+
+        if let Some((stage, expected_ver)) = self.self_update.take_ready() {
+            let controlling_others = !self.b.sessions().is_empty();
+            let being_controlled = snap.hosting.is_some();
+            if controlling_others {
+                let msg = tr("当前正在远控其他设备，请先关闭远控窗口后再更新", "Close active viewer windows before updating");
+                self.self_update.fail(msg.into());
+                self.toast(Tone::Warn, msg);
+            } else {
+                let svc = self.b.service_installed() && !self.b.service_other();
+                if being_controlled
+                    && let Err(e) = crate::update::can_apply_unattended(svc)
+                {
+                    let msg = format!("{e:#}");
+                    self.self_update.fail(msg.clone());
+                    self.toast(Tone::Warn, msg);
+                } else {
+                    self.b.prepare_for_self_update();
+                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, true, Some(&expected_ver), None) {
+                        let msg = format!("{e:#}");
+                        self.self_update.fail(msg.clone());
+                        self.toast(Tone::Err, msg);
+                    }
+                }
+            }
+        }
+
         if self.confirm.is_none() {
             self.paste_anywhere(&ctx);
         }
@@ -5904,7 +6198,7 @@ impl App {
         }
     }
 
-    fn build_deploy_config(&self, snap: &Snap) -> crate::deploy::DeployConfig {
+    fn build_deploy_config(&self, snap: &Snap, allow_entry: String) -> crate::deploy::DeployConfig {
         let mut relays = Vec::new();
         for r in &snap.relays {
             if !r.url.is_empty() {
@@ -5914,7 +6208,7 @@ impl App {
         let relay_primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
         crate::deploy::DeployConfig {
             name: None,
-            allow: if snap.me.is_empty() { Vec::new() } else { vec![snap.me.clone()] },
+            allow: if allow_entry.is_empty() { Vec::new() } else { vec![allow_entry] },
             relays,
             relay_primary: if snap.relays.is_empty() { None } else { Some(relay_primary) },
             public_relays: Some(snap.public),
@@ -5951,36 +6245,69 @@ impl App {
         let events = self.admin_events.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = b.request(&format!("admin-trigger-update\t{id}"));
+            let res = b.request(&format!("admin-trigger-update\t{id}\treceipt-v1"));
             let (tone, text) = match res {
-                Ok(body) => {
-                    let line = body.trim();
-                    if let Some(ver) = line.strip_prefix("updating\t") {
-                        let t = if is_en() {
-                            format!("\"{name}\" is updating to v{ver} and will reconnect automatically")
-                        } else {
-                            format!("「{name}」正在更新至 v{ver}，完成后将自动恢复在线")
-                        };
-                        (Tone::Ok, t)
-                    } else if let Some(ver) = line.strip_prefix("up_to_date\t") {
-                        let t = if is_en() {
-                            format!("\"{name}\" is already up to date (v{ver})")
-                        } else {
-                            format!("「{name}」已是最新版本（v{ver}）")
-                        };
-                        (Tone::Info, t)
+                Ok(body) => match remote_update_reply(&body) {
+                    RemoteUpdateReply::Updating(ver, None) => (Tone::Info, if is_en() {
+                        format!("\"{name}\" accepted the update to v{ver}; this host cannot confirm the result")
                     } else {
-                        (Tone::Ok, format!("「{name}」: {line}"))
+                        format!("「{name}」已受理 v{ver} 更新；此版本无法回报结果，升级未确认")
+                    }),
+                    RemoteUpdateReply::Updating(ver, Some(attempt)) => {
+                        let t = if is_en() {
+                            format!("\"{name}\" is updating to v{ver}; checking the running version…")
+                        } else {
+                            format!("「{name}」正在更新至 v{ver}，等待确认运行版本…")
+                        };
+                        Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone: Tone::Info, text: t });
+                        let mut pending = vec![(id, ver.to_string(), attempt.to_string())];
+                        let outcomes = verify_remote_versions(&b, &mut pending);
+                        match outcomes.into_iter().next().map(|(_, o)| o) {
+                            Some(RemoteVerifyOutcome::Updated) => (Tone::Ok, if is_en() {
+                                format!("\"{name}\" is now running v{ver}")
+                            } else {
+                                format!("「{name}」已升级至 v{ver}")
+                            }),
+                            Some(RemoteVerifyOutcome::Failed { running, reason }) => {
+                                let detail = if reason.is_empty() {
+                                    running.map(|r| format!("v{r}")).unwrap_or_default()
+                                } else {
+                                    reason
+                                };
+                                (Tone::Warn, if is_en() {
+                                    format!("\"{name}\" update to v{ver} failed ({detail})")
+                                } else {
+                                    format!("「{name}」升级至 v{ver} 失败（{detail}）")
+                                })
+                            }
+                            Some(RemoteVerifyOutcome::Unconfirmed { running: Some(cur) }) => (Tone::Info, if is_en() {
+                                format!("Update result for \"{name}\" is unconfirmed (still running v{cur}, target v{ver})")
+                            } else {
+                                format!("「{name}」升级结果待确认（当前仍运行 v{cur}，目标 v{ver}）")
+                            }),
+                            _ => (Tone::Info, if is_en() {
+                                format!("Update result for \"{name}\" is not confirmed yet (target v{ver})")
+                            } else {
+                                format!("「{name}」升级结果待确认（目标 v{ver}）")
+                            }),
+                        }
                     }
-                }
-                Err(e) => {
-                    let t = if is_en() {
-                        format!("Remote update for \"{name}\" failed: {e:#}")
+                    RemoteUpdateReply::UpToDate(ver) => (Tone::Info, if is_en() {
+                        format!("\"{name}\" is already up to date (v{ver})")
                     } else {
-                        format!("「{name}」远程升级失败：{e:#}")
-                    };
-                    (Tone::Warn, t)
-                }
+                        format!("「{name}」已是最新版本（v{ver}）")
+                    }),
+                    RemoteUpdateReply::Unknown => (Tone::Info, if is_en() {
+                        format!("Update result for \"{name}\" is unknown; check its version when it is online")
+                    } else {
+                        format!("「{name}」升级结果未确认，请在设备上线后查看版本")
+                    }),
+                },
+                Err(e) => (Tone::Warn, if is_en() {
+                    format!("Remote update for \"{name}\" failed: {e:#}")
+                } else {
+                    format!("「{name}」远程升级失败：{e:#}")
+                }),
             };
             Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone, text });
         });
@@ -6002,21 +6329,35 @@ impl App {
         let events = self.admin_events.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut ok = 0usize;
+            let mut pending = Vec::new();
             let mut up_to_date = 0usize;
             let mut failed = 0usize;
+            let mut unknown = 0usize;
             for (id, _) in targets {
-                match b.request(&format!("admin-trigger-update\t{id}")) {
-                    Ok(body) if body.trim().starts_with("up_to_date\t") => up_to_date += 1,
-                    Ok(_) => ok += 1,
+                match b.request(&format!("admin-trigger-update\t{id}\treceipt-v1")) {
+                    Ok(body) => match remote_update_reply(&body) {
+                        RemoteUpdateReply::Updating(ver, Some(attempt)) => pending.push((id, ver.to_string(), attempt.to_string())),
+                        RemoteUpdateReply::Updating(_, None) => unknown += 1,
+                        RemoteUpdateReply::UpToDate(_) => up_to_date += 1,
+                        RemoteUpdateReply::Unknown => unknown += 1,
+                    },
                     Err(_) => failed += 1,
                 }
             }
-            let tone = if failed > 0 && ok == 0 { Tone::Warn } else { Tone::Ok };
+            let outcomes = verify_remote_versions(&b, &mut pending);
+            let mut updated = 0usize;
+            for (_, outcome) in outcomes {
+                match outcome {
+                    RemoteVerifyOutcome::Updated => updated += 1,
+                    RemoteVerifyOutcome::Failed { .. } => failed += 1,
+                    RemoteVerifyOutcome::Unconfirmed { .. } => unknown += 1,
+                }
+            }
+            let tone = if failed > 0 { Tone::Warn } else if unknown > 0 { Tone::Info } else { Tone::Ok };
             let text = if is_en() {
-                format!("Batch update: {ok} updating, {up_to_date} up to date, {failed} failed")
+                format!("Batch update: {updated} updated, {up_to_date} up to date, {unknown} unconfirmed, {failed} failed")
             } else {
-                format!("批量升级完成：{ok} 台更新中，{up_to_date} 台已是最新，{failed} 台失败")
+                format!("批量升级：{updated} 台已升级，{up_to_date} 台已是最新，{unknown} 台未确认，{failed} 台失败")
             };
             Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone, text });
         });
@@ -6073,6 +6414,8 @@ impl App {
             self.b.preview_only();
             return;
         }
+        self.remote_cfg_generation = self.remote_cfg_generation.wrapping_add(1);
+        let generation = self.remote_cfg_generation;
         self.remote_cfg = Some(RemoteConfigModal {
             id,
             name,
@@ -6096,7 +6439,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = b.request(&format!("admin-get-config\t{id}")).map_err(|e| format!("{e:#}"));
-            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigLoaded { id, result });
+            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigLoaded { id, generation, result });
         });
     }
 
@@ -6239,12 +6582,13 @@ impl App {
         if close_modal {
             self.remote_cfg = None;
         } else if let Some((id, payload)) = save_payload {
+            let generation = self.remote_cfg_generation;
             let b = self.b.clone();
             let events = self.admin_events.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result = b.request(&format!("admin-set-config\t{id}\t{payload}")).map_err(|e| format!("{e:#}"));
-                Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigSaved { id, result });
+                Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigSaved { id, generation, result });
             });
         }
     }
@@ -6459,7 +6803,7 @@ impl App {
             let mut lan = snap.lan;
             let lan_title = tr("局域网发现", "LAN Discovery");
             Item::new(Lead::Icon(ic::WIFI), lan_title)
-                .desc(tr("允许同一局域网内的设备自动发现本机", "Allow devices on the same LAN to discover this PC"))
+                .desc(tr("允许与同一局域网的陌生设备自动互相发现", "Allow automatic mutual discovery with new devices on the same LAN"))
                 .show(ui, |ui| {
                     if switch(ui, &mut lan, true, lan_title).changed() {
                         b.act(&format!("set\tlan\t{}", lan as u8));
@@ -6792,56 +7136,211 @@ impl App {
                     .show(ui, |ui| {
                         switch(ui, &mut self.deploy_opts.install_service, true, "deploy-install-svc");
                     });
+                if let Some(batch) = &snap.batch {
+                    let rem = if batch.remaining_secs == 0 {
+                        tr("已过期", "expired").to_string()
+                    } else if batch.remaining_secs >= 3600 {
+                        if is_en() {
+                            format!("{}h left", batch.remaining_secs / 3600)
+                        } else {
+                            format!("剩余 {} 小时", batch.remaining_secs / 3600)
+                        }
+                    } else {
+                        let mins = (batch.remaining_secs / 60).max(1);
+                        if is_en() {
+                            format!("{mins}m left")
+                        } else {
+                            format!("剩余 {mins} 分钟")
+                        }
+                    };
+                    let status_desc = if is_en() {
+                        format!(
+                            "Enrolled {}/{} ({}){}",
+                            batch.enrolled,
+                            batch.max_devices,
+                            rem,
+                            if batch.usable { "" } else { " — inactive" }
+                        )
+                    } else {
+                        format!(
+                            "已注册 {}/{} 台（{}）{}",
+                            batch.enrolled,
+                            batch.max_devices,
+                            rem,
+                            if batch.usable { "" } else { " — 已失效" }
+                        )
+                    };
+                    Item::new(Lead::Icon(ic::SHIELD), tr("当前批量注册码", "Active Batch Code"))
+                        .desc(&status_desc)
+                        .show(ui, |ui| {
+                            if Btn::new(tr("撤销注册码", "Revoke")).show(ui).clicked() {
+                                if super::backend::PREVIEW {
+                                    self.b.preview_only();
+                                } else {
+                                    match self.b.request("batch-revoke") {
+                                        Ok(reply) if reply.is_empty() => self.toast(Tone::Ok, tr(
+                                            "已撤销批量注册码（已注册设备不受影响）", "Batch code revoked (enrolled devices kept)",
+                                        )),
+                                        _ => self.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
+                                    }
+                                }
+                            }
+                        });
+                }
                 Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
                     .desc(tr(
-                        "生成含本机免确认授权与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
-                        "Generate deploy.toml with this PC pre-authorized and current relays; place next to exe or run `deploy`",
+                        "生成含批量注册码与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
+                        "Generate deploy.toml with a batch enrollment code and current relays; place next to exe or run `deploy`",
                     ))
                     .show(ui, |ui| {
-                        if Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked() {
-                            let cfg = self.build_deploy_config(snap);
-                            let content = crate::deploy::render_deploy_toml(&cfg);
-                            match crate::install::live_exe()
-                                .map(|e| e.with_file_name("deploy.toml"))
-                                .and_then(|p| std::fs::write(&p, content).map(|_| p).map_err(Into::into))
-                            {
-                                Ok(path) => {
-                                    let msg = if is_en() {
-                                        format!("Saved {}", path.display())
-                                    } else {
-                                        format!("已导出至 {}", path.display())
-                                    };
-                                    self.toast(Tone::Ok, msg);
-                                }
+                        let export = Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked();
+                        let copy = Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked();
+                        if !export && !copy { return; }
+                        if super::backend::PREVIEW { self.b.preview_only(); return; }
+                        let Ok(code) = self.b.request("batch-code-reuse") else {
+                            self.toast(Tone::Err, tr("未能生成批量注册码，请检查后台服务是否在线且已更新", "Could not get a batch code; check that the service is online and up to date"));
+                            return;
+                        };
+                        let code = code.trim();
+                        if !rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me) {
+                            self.toast(Tone::Err, tr("未收到本机的有效批量注册码", "No valid batch code for this controller"));
+                            return;
+                        }
+                        let cfg = self.build_deploy_config(snap, code.to_owned());
+                        if export {
+                            match crate::deploy::export_config(&cfg) {
+                                Ok(path) => self.toast(Tone::Ok, format!("{} {}", tr("已导出至", "Saved to"), path.display())),
                                 Err(e) => self.toast(Tone::Err, format!("{e:#}")),
                             }
-                        }
-                        if Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked() {
-                            let cfg = self.build_deploy_config(snap);
-                            let ps = crate::deploy::render_powershell_command(&cfg);
-                            ui.ctx().copy_text(ps);
-                            self.toast(
-                                Tone::Ok,
-                                tr("已复制 PowerShell 部署命令", "Copied PowerShell deploy command"),
-                            );
+                        } else {
+                            ui.ctx().copy_text(crate::deploy::render_powershell_command(&cfg));
+                            self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
                         }
                     });
             });
         }
 
+
+        let phase = self.self_update.snapshot();
+        let controlling_others = !self.b.sessions().is_empty();
+        let being_controlled = snap.hosting.is_some();
         let title = format!("{} v{}", crate::identity::PRODUCT_NAME, crate::update::APP_VERSION);
-        set_head(ui, tr("关于", "About"), None);
+        let desc = match &phase {
+            UpdatePhase::Idle => tr("仅支持手动检查更新，不在后台自动弹窗", "Check for updates manually; never prompts in background").to_string(),
+            UpdatePhase::Checking => tr("正在检查更新…", "Checking for updates…").to_string(),
+            UpdatePhase::UpToDate => tr("已是最新版本", "You are on the latest version").to_string(),
+            UpdatePhase::Available(m) => {
+                let next = m.version.trim().trim_start_matches('v');
+                let note = m.notes.lines().next().map(str::trim).unwrap_or("");
+                if is_en() {
+                    if note.is_empty() {
+                        format!("New version v{next} available")
+                    } else {
+                        format!("New version v{next} available · {note}")
+                    }
+                } else if note.is_empty() {
+                    format!("发现新版本 v{next}")
+                } else {
+                    format!("发现新版本 v{next} · {note}")
+                }
+            }
+            UpdatePhase::Downloading { version, done, total } => match total.filter(|&t| t > 0) {
+                Some(t) => {
+                    let pct = done.saturating_mul(100) / t;
+                    if is_en() {
+                        format!("Downloading v{version} · {pct}% ({:.1} / {:.1} MB)", *done as f64 / 1e6, t as f64 / 1e6)
+                    } else {
+                        format!("正在下载 v{version} · {pct}%（{:.1} / {:.1} MB）", *done as f64 / 1e6, t as f64 / 1e6)
+                    }
+                }
+                None => {
+                    if is_en() {
+                        format!("Downloading v{version} ({:.1} MB)…", *done as f64 / 1e6)
+                    } else {
+                        format!("正在下载 v{version}（{:.1} MB）…", *done as f64 / 1e6)
+                    }
+                }
+            },
+            UpdatePhase::ReadyToApply(..) => tr("正在应用更新并重启…", "Applying update and restarting…").to_string(),
+            UpdatePhase::Error(e) => {
+                if is_en() {
+                    format!("Update check failed: {e}")
+                } else {
+                    format!("更新失败：{e}")
+                }
+            }
+        };
+        let mut open_repo = false;
+        set_head_with(ui, tr("关于", "About"), None, 0.0, |ui| {
+            if set_head_link(ui, "GitHub", crate::update::GITHUB_URL).clicked() {
+                open_repo = true;
+            }
+        });
+        if open_repo && let Err(e) = crate::doctor::open_shell_target(crate::update::GITHUB_URL) {
+            self.toast(Tone::Warn, format!("{e:#}"));
+        }
+
         group(ui, |ui| {
             Item::new(Lead::Icon(ic::INFO), &title)
                 .desc(tr("从 GitHub 下载 Plus 修改版 EXE", "Download the Plus EXE from GitHub"))
                 .first(true)
                 .show(ui, |ui| {
+                    match &phase {
+                        UpdatePhase::Idle => {
                     if Btn::new(tr("检查更新", "Check for Updates")).show(ui).clicked()
                         && let Err(error) = crate::doctor::open_shell_target(&crate::update::windows_download_url())
                     {
                         self.toast(Tone::Err, format!("{error:#}"));
                     }
-                });
+
+                }
+                UpdatePhase::Checking => {
+                    Btn::new(tr("检查中…", "Checking…")).enabled(false).show(ui);
+                }
+                UpdatePhase::UpToDate => {
+                    if Btn::new(tr("重新检查", "Check Again")).show(ui).clicked() {
+                        self.self_update.start_check(ui.ctx());
+                    }
+                }
+                UpdatePhase::Available(m) => {
+                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() {
+                        self.self_update.start_check(ui.ctx());
+                    }
+                    if Btn::new(tr("立即更新", "Update Now")).look(Look::Primary).show(ui).clicked() {
+                        if controlling_others {
+                            self.toast(
+                                Tone::Warn,
+                                tr("当前正在远控其他设备，请先关闭远控窗口后再更新", "Close active viewer windows before updating"),
+                            );
+                        } else {
+                            let svc = self.b.service_installed() && !self.b.service_other();
+                            if being_controlled
+                                && let Err(e) = crate::update::can_apply_unattended(svc)
+                            {
+                                self.toast(Tone::Warn, format!("{e:#}"));
+                            } else {
+                                if being_controlled {
+                                    self.toast(
+                                        Tone::Info,
+                                        tr("正在下载更新，完成后将短暂断开并自动重连", "Downloading update; remote session will reconnect automatically"),
+                                    );
+                                }
+                                self.self_update.start_download(ui.ctx(), m.clone());
+                            }
+                        }
+                    }
+                }
+                UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..) => {
+                    Btn::new(tr("更新中…", "Updating…")).enabled(false).show(ui);
+                }
+                UpdatePhase::Error(_) => {
+                    if Btn::new(tr("重试", "Retry")).show(ui).clicked() {
+                        self.self_update.start_check(ui.ctx());
+                    }
+                }
+                    }
+            });
+
         });
         ui.spacing_mut().item_spacing = spacing;
     }
@@ -7351,6 +7850,11 @@ impl App {
                 }
             });
 
+            if snap.vdisplay_recovery
+                && Btn::new(tr("恢复显示布局", "Restore display layout")).enabled(!busy).show(ui).clicked()
+            {
+                self.b.vdisplay_recover();
+            }
             if !installed {
                 return;
             }
@@ -8147,6 +8651,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reopened_remote_config_ignores_both_kinds_of_stale_reply() {
+        let id = test_device(false, Status::Offline).id;
+        for result in [Ok(String::new()), Err("late failure".into())] {
+            for event in [
+                RemoteAdminEvent::ConfigLoaded { id, generation: 1, result: result.clone() },
+                RemoteAdminEvent::ConfigSaved { id, generation: 1, result: result.clone() },
+            ] {
+                assert!(!event.is_current(2));
+                assert!(event.is_current(1));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_update_worker_spawn_leaves_both_busy_phases() {
+        let update = SelfUpdate::default();
+        let ctx = egui::Context::default();
+        for phase in [
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading { version: "test".into(), done: 0, total: None },
+        ] {
+            *update.state.lock().unwrap() = phase;
+            update.handle_spawn(&ctx, Err(std::io::Error::other("spawn failed")));
+            assert!(matches!(update.snapshot(), UpdatePhase::Error(msg) if msg == "spawn failed"));
+        }
+    }
+
+    #[test]
     fn short_hosts() {
         assert_eq!(short_host("https://relay-a.example.com:7843/,https://203.0.113.7:7843/"), "relay-a");
         assert_eq!(short_host("https://203.0.113.7:7843/"), "203.0.113.7");
@@ -8172,11 +8704,9 @@ mod tests {
         assert_eq!(unknown, phone);
     }
 
-    #[test]
-    fn sub_line_matches_between_phone_and_desktop() {
-        let id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
-        let make = |phone: bool, status: Status| Dev {
-            id,
+    fn test_device(phone: bool, status: Status) -> Dev {
+        Dev {
+            id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             listed: true,
             auto: true,
             met: "-".into(),
@@ -8187,15 +8717,33 @@ mod tests {
             phone,
             form: 0,
             version: String::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn sub_line_reports_device_link_rtt_only_for_a_selected_measured_path() {
+        let label = |path, rtt_ms| sub_line(&test_device(false, Status::Online { path, rtt_ms }), None).0;
+        for (path, ms) in [(PathKind::None, 0.0), (PathKind::None, 255.0), (PathKind::Relay, 0.0), (PathKind::Direct, f64::NAN)] {
+            let text = label(path, ms);
+            assert!(!text.contains(" ms"), "{text}");
+            assert!(text.contains("在线") || text.contains("Online"), "{text}");
+        }
+        let measured = label(PathKind::Direct, 0.4);
+        assert!(measured.contains("<1 ms"), "{measured}");
+        assert!(measured.contains("设备连接") || measured.contains("Device link"), "{measured}");
+        assert!(label(PathKind::Relay, 124.6).contains("125 ms"));
+    }
+
+    #[test]
+    fn sub_line_matches_between_phone_and_desktop() {
         for status in [
             Status::Online { rtt_ms: 12.0, path: PathKind::Direct },
             Status::Offline,
             Status::Checking,
             Status::Unreachable,
         ] {
-            let desktop = sub_line(&make(false, status), None);
-            let phone = sub_line(&make(true, status), None);
+            let desktop = sub_line(&test_device(false, status), None);
+            let phone = sub_line(&test_device(true, status), None);
             assert_eq!(phone, desktop);
             assert!(!phone.0.contains("移动端") && !phone.0.contains("Mobile"));
         }

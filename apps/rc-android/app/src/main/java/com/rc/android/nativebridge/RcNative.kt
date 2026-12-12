@@ -25,6 +25,8 @@ interface NativeCallback {
     fun onCursorHidden()
     fun onCursorMeta(kind: Int)
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
+    fun onRelativeMouse(sessionToken: Long, active: Boolean)
+    fun onTouchCapability(sessionToken: Long, supported: Boolean)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
     fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int)
@@ -58,6 +60,7 @@ object RcNative {
     external fun nativeSetPrimaryRelay(url: String)
     external fun nativeOnForeground()
     external fun nativeOnBackground()
+    /** Keeps the host session alive while the controller temporarily leaves the device list. */
     external fun nativeSetTemporarilyAway(away: Boolean)
     external fun nativePasteCode(text: String): String
     external fun nativeConnect(
@@ -69,13 +72,17 @@ object RcNative {
         screenW: Int,
         screenH: Int,
         screenHz: Int,
+        sessionToken: Long,
         privacyScreen: Boolean,
         lockOnDisconnect: Boolean,
     ): String
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()
+    /** Global session security defaults, sent as a session message mid-connection. */
     external fun nativeSetSessionSecurity(privacyScreen: Boolean, lockOnDisconnect: Boolean)
     external fun nativeSelectMonitor(index: Int)
+    external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
+    external fun nativeSetRememberMonitorDpi(idHex: String, enabled: Boolean)
     external fun nativeFocusWindow(hwnd: Long)
     external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)
     external fun nativeCreateVirtualDisplay(
@@ -91,7 +98,9 @@ object RcNative {
     external fun nativeInstallVirtualDisplayDriver()
     external fun nativeInstallGamepadDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
+    /** Scales the Windows virtual display; percent is clamped to 100..200. */
     external fun nativeSetVirtualDisplayScale(percent: Int)
+    /** Peripheral mode: the host keeps reporting the real Windows pointer. */
     external fun nativeSetCursorMode(host: Boolean)
     external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
     external fun nativeSetLockOnDisconnect(idHex: String, on: Boolean)
@@ -114,6 +123,7 @@ object RcNative {
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
+    external fun nativeSendTouchFrame(words: IntArray)
     external fun nativeSendPen(
         phase: Int,
         x: Int,

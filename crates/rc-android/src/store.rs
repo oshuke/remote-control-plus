@@ -109,6 +109,12 @@ pub struct VdisplayPref {
     pub auto_privacy: bool,
     #[serde(default)]
     pub lock_on_disconnect: Option<bool>,
+    /// Remember the per-monitor scale the user picked on this host.
+    #[serde(default)]
+    pub remember_monitor_dpi: bool,
+    /// Monitor id -> Windows scale percent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub monitor_dpi: BTreeMap<String, u16>,
 }
 
 impl Default for VdisplayPref {
@@ -122,6 +128,8 @@ impl Default for VdisplayPref {
             custom_hz: 60,
             auto_privacy: false,
             lock_on_disconnect: None,
+            remember_monitor_dpi: false,
+            monitor_dpi: BTreeMap::new(),
         }
     }
 }

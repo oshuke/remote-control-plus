@@ -129,6 +129,7 @@ fun DevicesScreen(
     state: RcUiState,
     deviceHomeSnapshots: Map<String, DeviceHomeSnapshot> = emptyMap(),
     onRefreshScan: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onToggleOrientation: () -> Unit = {},
     onPasteCode: (String) -> Unit,
     onClearPasteFeedback: () -> Unit,
     onOpenScanner: () -> Unit,
@@ -862,17 +863,17 @@ fun DevicesScreen(
                 unlockPasswordDevice = null
                 unlockPasswordDraft = ""
             },
-            title = { Text(s.unlockPasswordTitle) },
+            title = { Text(s.plus.unlockPasswordTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(s.unlockPasswordMessage, fontSize = 13.5.sp)
+                    Text(s.plus.unlockPasswordMessage, fontSize = 13.5.sp)
                     if (configured) {
-                        Text(s.unlockPasswordConfigured, color = c.label2, fontSize = 12.5.sp)
+                        Text(s.plus.unlockPasswordConfigured, color = c.label2, fontSize = 12.5.sp)
                     }
                     OutlinedTextField(
                         value = unlockPasswordDraft,
                         onValueChange = { unlockPasswordDraft = it },
-                        label = { Text(s.fingerprintPasswordHint) },
+                        label = { Text(s.plus.fingerprintPasswordHint) },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                     )
@@ -888,7 +889,7 @@ fun DevicesScreen(
                         onSetDeviceUnlockPassword(device, password)
                     },
                 ) {
-                    Text(s.unlockPasswordSave)
+                    Text(s.plus.unlockPasswordSave)
                 }
             },
             dismissButton = {
@@ -901,7 +902,7 @@ fun DevicesScreen(
                                 onClearDeviceUnlockPassword(device)
                             },
                         ) {
-                            Text(s.unlockPasswordRemove)
+                            Text(s.plus.unlockPasswordRemove)
                         }
                     }
                     TextButton(
@@ -1718,9 +1719,9 @@ private fun DeviceMenuAnchor(
                     )
                     PopoverMenuItem(
                         label = if (unlockConfigured) {
-                            "${s.menuUnlockPassword} · ${if (s.isEn) "saved" else "已设置"}"
+                            "${s.plus.menuUnlockPassword} · ${if (s.isEn) "saved" else "已设置"}"
                         } else {
-                            s.menuUnlockPassword
+                            s.plus.menuUnlockPassword
                         },
                         icon = Icons.Rounded.Lock,
                         onClick = {
