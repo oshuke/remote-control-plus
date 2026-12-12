@@ -20,7 +20,10 @@ pub const GITHUB_URL: &str = "https://github.com/oshuke/remote-control-plus";
 pub fn windows_download_url() -> String {
     format!("https://github.com/{GITHUB_REPO}/releases/latest/download/remote-control-plus.exe")
 }
-const UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
+// Plus-owned ed25519 public key for the `latest-plus.json` update manifest. The matching
+// private seed lives outside the repository (and in the UPDATE_SIGNING_KEY CI secret), so
+// only this public half is ever committed.
+const UPDATE_PUBLIC_KEY_HEX: &str = "bdf5d2d0ca09f901fbfb0083b242ecf70262ef42e1df9cae6193e6b4530278b6";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -1271,7 +1274,7 @@ mod tests {
             sha256: "0".repeat(64),
             notes: "test".into(),
             urls: vec!["https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.1/remote-control-plus.exe".into()],
-            sig: "fc107aa84f23e17d30fa3bdf4088801a508d40269e7465e2eb3ce6aa70f24c5319a42156cd07255f733fe97c20832466d13a9c8feb9381510362f2076f27ae0c".into(),
+            sig: "b569694ca2cd0d13511a325b2701e77f077745da19f7fb72b6c72da1d7ee10ebe206dfdb5fda1e336bd7caccd5921336ba62055c0d192a5efa6e35d6a60d1e01".into(),
         };
         verify_manifest_with_key(&m, UPDATE_PUBLIC_KEY_HEX).expect("valid signature");
 

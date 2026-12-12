@@ -1,5 +1,13 @@
 # 发布说明
 
+## 1.2.14 · Plus（更新通道签名密钥）
+
+- **自动更新通道打通**　Plus 自有更新清单 `latest-plus.json` 改用 Plus 自有的 ed25519 密钥对签名（此前沿用上游公钥，Plus 拿不到对应私钥，签名步骤在 CI 与本机都无法执行，Windows 端检查更新始终失败）。本版本起客户端内置 Plus 公钥，更新清单随 Release 发布并可被校验，Windows 端可正常发现并下载新版本。
+- **Windows 端更新流程**　检查更新 → 校验清单签名 → 下载 `remote-control-plus.exe` → 校验 sha256 → 启动前自检版本号后替换；Android 端沿用清单中的 APK 版本号与 sha256，并校验 APK 与已安装包为同一签名证书。
+- **覆盖更新**　Windows 10/11 x64 使用 `remote-control-plus.exe` 覆盖；Android 10+ ARM64 使用 `remote-control-plus.apk` 覆盖安装。建议双端同时升级到本版本，1.2.13 及更早版本因内置的是旧公钥，读取本清单会提示签名校验失败。
+
+---
+
 ## 1.2.13 · Plus（上游 v1.2.5–v1.2.13 同步）
 
 Plus 合并上游 v1.2.5 至 v1.2.13 全部更新，自有功能全部保留：
