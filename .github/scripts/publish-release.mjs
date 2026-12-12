@@ -84,7 +84,13 @@ function buildManifest() {
   if (apkPath) {
     const apk = fs.readFileSync(apkPath);
     const parts = version.split('-')[0].split('.').map((p) => parseInt(p, 10) || 0);
-    const code = Math.max(1, (parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0));
+    // Must match apps/rc-android/app/build.gradle.kts exactly, including the *100 that keeps the
+    // code above the older internal test builds; the phone rejects an APK whose versionCode
+    // does not equal the one advertised here.
+    const code = Math.max(
+      1,
+      ((parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0)) * 100,
+    );
     const name = path.basename(apkPath);
     const apkUrls = [];
     if (cnbRepo) apkUrls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);

@@ -35,10 +35,13 @@ val appVersionName = System.getenv("RC_BUILD_VERSION")
     ?.takeIf { it.isNotEmpty() }
     ?: "1.0.5"
 
-// 0.1.2 -> 1002, 1.4.20 -> 1004020: grows with the semver, so Android accepts each update.
+// 0.1.2 -> 100200, 1.4.20 -> 100402000: grows with the semver, so Android accepts each update.
+// The trailing *100 keeps the code above the codes used by the older internal test builds
+// (1.3.0-test shipped 1003000), otherwise installing a 1.2.x release over one of those
+// devices is rejected as a version downgrade.
 val appVersionCode = appVersionName.substringBefore('-').split('.')
     .map { it.toIntOrNull() ?: 0 }
-    .let { p -> p.getOrElse(0) { 0 } * 1_000_000 + p.getOrElse(1) { 0 } * 1_000 + p.getOrElse(2) { 0 } }
+    .let { p -> (p.getOrElse(0) { 0 } * 1_000_000 + p.getOrElse(1) { 0 } * 1_000 + p.getOrElse(2) { 0 }) * 100 }
     .coerceAtLeast(1)
 
 // Where the Plus app looks for its separate release manifest `latest-plus.json` (comma-separated, tried in
