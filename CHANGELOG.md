@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.15 · Remote Control Plus
+- 原项目已实现大部分功能并满足用户当前需求，Plus 后续不再继续开发，未来可能停止更新
+- 本版仍保留原版缺失的 Android 指纹解锁功能
+
 ## v1.2.6
 - 修复 Android 端竖屏进横屏全屏时退场 Hub TextureView 劫持并销毁解码器 Surface 导致画面卡死模糊、无法切屏的严重回归，并按 AppLayer 隔离解码器 Surface 所有权
 - 修复 Android 端全屏退回导播台偶发黑屏 1.5s 问题：缓存最近 IDR 关键帧实现新 Surface 首帧秒出，并将恢复重试间隔缩短至 350ms

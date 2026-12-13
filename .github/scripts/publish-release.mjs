@@ -17,7 +17,7 @@ const inheritPc = process.env.INHERIT_PC === '1';
 const prevManifestUrl = (process.env.PREV_MANIFEST_URL || '').trim();
 
 function stripTagPrefix(rawTag) {
-  return rawTag.replace(/^(?:pc-|android-|relay-)?v/, '');
+  return rawTag.replace(/^(?:(?:pc-|android-|relay-|plus-)?v)/, '');
 }
 
 function resolveReleaseNotes(rawTag, version) {
@@ -104,9 +104,9 @@ async function buildManifest() {
 
     const urls = [];
     if (cnbRepo) {
-      urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control.exe`);
+      urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control-plus.exe`);
     }
-    urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control.exe`);
+    urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control-plus.exe`);
 
     manifest = { version, sha256, notes, urls, sig };
   } else if (inheritPc) {
@@ -132,7 +132,7 @@ async function buildManifest() {
   if (apkPath) {
     const apk = fs.readFileSync(apkPath);
     const parts = version.split('-')[0].split('.').map((p) => parseInt(p, 10) || 0);
-    const code = Math.max(1, (parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0));
+    const code = Math.max(1, ((parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0)) * 100);
     const name = path.basename(apkPath);
     const apkUrls = [];
     if (cnbRepo) apkUrls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);

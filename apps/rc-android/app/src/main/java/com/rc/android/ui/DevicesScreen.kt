@@ -59,13 +59,17 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
@@ -104,6 +108,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -135,6 +140,9 @@ fun DevicesScreen(
     onRenameDevice: (DeviceItem, String) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
     onOpenSettings: () -> Unit,
+    onSetDeviceUnlockPassword: (DeviceItem, String) -> Unit,
+    onClearDeviceUnlockPassword: (DeviceItem) -> Unit,
+    fingerprintConfiguredDeviceIds: Set<String>,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -148,6 +156,9 @@ fun DevicesScreen(
     var codeText by remember { mutableStateOf("") }
     var isRefreshing by remember { mutableStateOf(false) }
     var renamingDeviceId by remember { mutableStateOf<String?>(null) }
+    var unlockPickerOpen by remember { mutableStateOf(false) }
+    var unlockPasswordDevice by remember { mutableStateOf<DeviceItem?>(null) }
+    var unlockPasswordDraft by remember { mutableStateOf("") }
 
     LaunchedEffect(openAddSheetTrigger) {
         if (openAddSheetTrigger > 0) {
@@ -243,6 +254,19 @@ fun DevicesScreen(
                                 },
                                 onLongClick = onOpenScanner,
                             )
+                            if (state.devices.isNotEmpty()) {
+                                LiquidNavCircleButton(
+                                    onClick = { unlockPickerOpen = true },
+                                    contentDescription = s.fingerprint.passwordTitle,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = c.label,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                            }
                             LiquidNavCircleButton(
                                 onClick = onOpenSettings,
                                 contentDescription = s.settings,
@@ -824,6 +848,86 @@ fun DevicesScreen(
                 }
             }
         }
+    }
+    if (unlockPickerOpen) {
+        AlertDialog(
+            onDismissRequest = { unlockPickerOpen = false },
+            title = { Text(s.fingerprint.passwordTitle) },
+            text = {
+                Column {
+                    Text(s.fingerprint.passwordMessage)
+                    state.devices.forEach { device ->
+                        TextButton(
+                            onClick = {
+                                unlockPasswordDevice = device
+                                unlockPickerOpen = false
+                            },
+                        ) {
+                            Text(
+                                if (device.id in fingerprintConfiguredDeviceIds) {
+                                    "${device.name} · ${s.fingerprint.passwordConfigured}"
+                                } else {
+                                    device.name
+                                },
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { unlockPickerOpen = false }) { Text(s.cancel) } },
+        )
+    }
+    unlockPasswordDevice?.let { device ->
+        val configured = device.id in fingerprintConfiguredDeviceIds
+        AlertDialog(
+            onDismissRequest = {
+                unlockPasswordDevice = null
+                unlockPasswordDraft = ""
+            },
+            title = { Text(s.fingerprint.passwordTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("${device.name}: ${s.fingerprint.passwordMessage}")
+                    OutlinedTextField(
+                        value = unlockPasswordDraft,
+                        onValueChange = { unlockPasswordDraft = it },
+                        label = { Text(s.fingerprint.passwordHint) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = unlockPasswordDraft.isNotEmpty(),
+                    onClick = {
+                        val value = unlockPasswordDraft
+                        unlockPasswordDevice = null
+                        unlockPasswordDraft = ""
+                        onSetDeviceUnlockPassword(device, value)
+                    },
+                ) { Text(s.fingerprint.passwordSave) }
+            },
+            dismissButton = {
+                Row {
+                    if (configured) {
+                        TextButton(
+                            onClick = {
+                                unlockPasswordDevice = null
+                                unlockPasswordDraft = ""
+                                onClearDeviceUnlockPassword(device)
+                            },
+                        ) { Text(s.fingerprint.passwordRemove) }
+                    }
+                    TextButton(
+                        onClick = {
+                            unlockPasswordDevice = null
+                            unlockPasswordDraft = ""
+                        },
+                    ) { Text(s.cancel) }
+                }
+            },
+        )
     }
 }
 

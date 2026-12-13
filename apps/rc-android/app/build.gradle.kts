@@ -8,7 +8,7 @@ plugins {
 }
 
 val signingProps = Properties().apply {
-    val homeCfg = file("${System.getProperty("user.home")}/.config/remote-control/android-signing.properties")
+    val homeCfg = file("${System.getProperty("user.home")}/.config/remote-control-plus/android-signing.properties")
     if (homeCfg.isFile) {
         FileInputStream(homeCfg).use { load(it) }
     }
@@ -30,34 +30,31 @@ val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
 
 val appVersionName = System.getenv("RC_BUILD_VERSION")
     ?.trim()
+    ?.removePrefix("plus-")
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
-    ?: "0.1.0"
+    ?: "1.2.15"
 
-// 0.1.2 -> 1002, 1.4.20 -> 1004020: grows with the semver, so Android accepts each update.
+// The scale factor keeps release versions above the older internal test build codes.
 val appVersionCode = appVersionName.substringBefore('-').split('.')
     .map { it.toIntOrNull() ?: 0 }
-    .let { p -> p.getOrElse(0) { 0 } * 1_000_000 + p.getOrElse(1) { 0 } * 1_000 + p.getOrElse(2) { 0 } }
+    .let { p -> (p.getOrElse(0) { 0 } * 1_000_000 + p.getOrElse(1) { 0 } * 1_000 + p.getOrElse(2) { 0 }) * 100 }
     .coerceAtLeast(1)
 
-// Where the app looks for the shared release manifest `latest.json` (comma-separated, tried in
-// order; the PC updater reads the same files). RC_UPDATE_URL overrides it for local tests.
+// RC_UPDATE_URL overrides the Plus release manifest for local tests.
 val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
-    ?: listOf(
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json",
-        "https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json",
-    ).joinToString(",")
+    ?: "https://github.com/oshuke/remote-control-plus/releases/latest/download/latest-plus.json"
 
 android {
     namespace = "com.rc.android"
     compileSdk = 35
 
     base {
-        archivesName.set("remote-control")
+        archivesName.set("remote-control-plus")
     }
 
     defaultConfig {
-        applicationId = "com.rc.android"
+        applicationId = "com.rc.android.plus"
         minSdk = 29
         targetSdk = 35
         versionCode = appVersionCode
@@ -134,6 +131,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.10.0")
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.fragment:fragment-ktx:1.8.9")
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

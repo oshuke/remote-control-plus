@@ -166,6 +166,7 @@ data class GamepadState(
 
 const val HINT_NO_DISPLAY = 1
 const val HINT_RDP = 4
+const val HINT_LOCKED = 3
 const val MAX_VIRTUAL_DISPLAYS = 4
 
 data class MonitorInfo(
@@ -435,6 +436,11 @@ data class RcUiState(
     val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
     val hintCode: Int = 0,
     val hintMessage: String = "",
+    val fingerprintUnlockEnabled: Boolean = false,
+    val fingerprintUnlockPrompt: Boolean = false,
+    val fingerprintPasswordReady: Boolean = false,
+    val fingerprintConfiguredDeviceIds: Set<String> = emptySet(),
+    val fingerprintSetupRequest: Long = 0L,
     val pasteFeedback: PasteFeedback? = null,
     val pasteBusy: Boolean = false,
     val hasFirstFrame: Boolean = false,
@@ -492,6 +498,9 @@ data class RcUiState(
         windowThumbs = emptyMap(),
         hintCode = 0,
         hintMessage = "",
+        fingerprintUnlockEnabled = false,
+        fingerprintUnlockPrompt = false,
+        fingerprintPasswordReady = false,
         hasFirstFrame = false,
         hostSupportsMultiTouch = false,
         // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),

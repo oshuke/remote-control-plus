@@ -7,6 +7,25 @@ import com.rc.android.model.AppLanguage
 import java.util.Locale
 
 @Immutable
+data class FingerprintStrings(
+    val unlockTitle: String,
+    val unlockMessage: String,
+    val enable: String,
+    val skip: String,
+    val prompt: String,
+    val passwordHint: String,
+    val savePrompt: String,
+    val saved: String,
+    val verifyFailed: String,
+    val unavailable: String,
+    val passwordTitle: String,
+    val passwordMessage: String,
+    val passwordSave: String,
+    val passwordRemove: String,
+    val passwordConfigured: String,
+)
+
+@Immutable
 data class RcStrings(
     val isEn: Boolean,
 
@@ -255,6 +274,7 @@ data class RcStrings(
     val toastRechecking: String,
     val incomingAskTitleFmt: String,
     val incomingAskSubtitle: String,
+    val fingerprint: FingerprintStrings,
 ) {
     fun countDevices(n: Int): String = if (isEn) "$n" else "$n $unitDevices"
     fun incomingAskTitle(name: String): String =
@@ -511,6 +531,23 @@ val ZhRcStrings = RcStrings(
     toastRechecking = "正在重新检测连接…",
     incomingAskTitleFmt = "「%s」想记住这台手机",
     incomingAskSubtitle = "同意后，这台电脑以后可以直接连接",
+    fingerprint = FingerprintStrings(
+        unlockTitle = "指纹解锁 Windows",
+        unlockMessage = "检测到被控电脑处于锁屏。是否启用指纹解锁？启用后需要输入一次 Windows 登录密码，之后验证指纹即可自动输入。密码仅保存在本机加密存储中。",
+        enable = "启用并输入密码",
+        skip = "暂不启用",
+        prompt = "验证指纹以解锁 Windows",
+        passwordHint = "Windows 登录密码",
+        savePrompt = "验证指纹后保存此电脑的解锁密码",
+        saved = "解锁密码已加密保存",
+        verifyFailed = "指纹验证未通过，密码未保存",
+        unavailable = "此设备没有可用的强指纹验证",
+        passwordTitle = "本机指纹解锁这台电脑",
+        passwordMessage = "填写 Windows 登录密码，验证指纹后加密保存。被控电脑锁屏时，识别指纹即可自动输入。",
+        passwordSave = "验证并保存",
+        passwordRemove = "删除已保存密码",
+        passwordConfigured = "这台电脑已保存解锁密码",
+    ),
 )
 
 val EnRcStrings = RcStrings(
@@ -752,6 +789,23 @@ val EnRcStrings = RcStrings(
     toastRechecking = "Rechecking connection…",
     incomingAskTitleFmt = "\"%s\" wants to remember this device",
     incomingAskSubtitle = "Once accepted, this computer can connect directly",
+    fingerprint = FingerprintStrings(
+        unlockTitle = "Unlock Windows with fingerprint",
+        unlockMessage = "The remote PC is locked. Enable fingerprint unlock? Enter the Windows sign-in credential once; later a fingerprint check enters it automatically. The credential stays in encrypted local storage.",
+        enable = "Enable and enter credential",
+        skip = "Not now",
+        prompt = "Verify fingerprint to unlock Windows",
+        passwordHint = "Windows sign-in credential",
+        savePrompt = "Verify fingerprint to save this computer's unlock credential",
+        saved = "Unlock credential saved securely",
+        verifyFailed = "Fingerprint failed; credential was not saved",
+        unavailable = "Strong fingerprint authentication is unavailable",
+        passwordTitle = "Unlock this computer with this device",
+        passwordMessage = "Enter the Windows sign-in credential, then verify your fingerprint to save it encrypted. When the PC is locked, a fingerprint check enters it automatically.",
+        passwordSave = "Verify and save",
+        passwordRemove = "Remove saved credential",
+        passwordConfigured = "An unlock credential is saved for this computer",
+    ),
 )
 
 val LocalRcStrings = staticCompositionLocalOf { ZhRcStrings }

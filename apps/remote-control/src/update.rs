@@ -14,10 +14,13 @@ use sha2::{Digest, Sha256};
 
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
-const GITHUB_REPO: &str = "Peteroooooooo/remote-control";
-pub const GITHUB_URL: &str = "https://github.com/Peteroooooooo/remote-control";
-const CNB_REPO: &str = "peteroooooooo/remote-control";
-const UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
+const GITHUB_REPO: &str = "oshuke/remote-control-plus";
+pub const GITHUB_URL: &str = "https://github.com/oshuke/remote-control-plus";
+
+pub fn windows_download_url() -> String {
+    format!("https://github.com/{GITHUB_REPO}/releases/latest/download/remote-control-plus.exe")
+}
+const UPDATE_PUBLIC_KEY_HEX: &str = "bdf5d2d0ca09f901fbfb0083b242ecf70262ef42e1df9cae6193e6b4530278b6";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -90,12 +93,7 @@ struct UpdateState {
 }
 
 pub fn manifest_urls() -> Vec<String> {
-    let mut urls = Vec::with_capacity(2);
-    if !CNB_REPO.is_empty() {
-        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/latest.json"));
-    }
-    urls.push(format!("https://github.com/{GITHUB_REPO}/releases/latest/download/latest.json"));
-    urls
+    vec![format!("https://github.com/{GITHUB_REPO}/releases/latest/download/latest-plus.json")]
 }
 
 fn canonical_payload(version: &str, sha256: &str) -> Vec<u8> {
@@ -1268,6 +1266,7 @@ mod tests {
 
     #[test]
     fn verifies_node_ed25519_signature() {
+        const FIXTURE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
         let m = Manifest {
             version: "0.3.1".into(),
             sha256: "0".repeat(64),
@@ -1275,15 +1274,15 @@ mod tests {
             urls: vec!["https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.1/remote-control.exe".into()],
             sig: "fc107aa84f23e17d30fa3bdf4088801a508d40269e7465e2eb3ce6aa70f24c5319a42156cd07255f733fe97c20832466d13a9c8feb9381510362f2076f27ae0c".into(),
         };
-        verify_manifest_with_key(&m, UPDATE_PUBLIC_KEY_HEX).expect("valid signature");
+        verify_manifest_with_key(&m, FIXTURE_PUBLIC_KEY_HEX).expect("valid signature");
 
         let mut bad = m.clone();
         bad.version = "0.3.2".into();
-        assert!(verify_manifest_with_key(&bad, UPDATE_PUBLIC_KEY_HEX).is_err());
+        assert!(verify_manifest_with_key(&bad, FIXTURE_PUBLIC_KEY_HEX).is_err());
 
         let mut http_only = m.clone();
         http_only.urls = vec!["http://example.com/rc.exe".into()];
-        assert!(verify_manifest_with_key(&http_only, UPDATE_PUBLIC_KEY_HEX).is_err());
+        assert!(verify_manifest_with_key(&http_only, FIXTURE_PUBLIC_KEY_HEX).is_err());
     }
 
     #[test]

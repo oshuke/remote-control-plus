@@ -36,6 +36,7 @@ import com.rc.android.model.GDRIVER_NOT_INSTALLED
 import com.rc.android.model.GDRIVER_UNKNOWN
 import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.GamepadState
+import com.rc.android.model.HINT_LOCKED
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
@@ -80,6 +81,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
@@ -127,6 +129,10 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private var appContext: Context? = null
     private var appUpdater: AppUpdater? = null
+    private var fingerprintUnlockStore: FingerprintUnlockStore? = null
+    private val autoUnlockInFlight = AtomicBoolean(false)
+    private var pendingUnlockDeviceId = ""
+    private var pendingUnlockPassword = ""
 
     /** Lives with the ViewModel so a download keeps going across activity recreation. */
     fun updater(context: Context): AppUpdater =
@@ -183,6 +189,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
         val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
+        fingerprintUnlockStore = FingerprintUnlockStore(appCtx)
         _ui.update {
             it.copy(
                 quality = QualityPrefs(showStatsHud = savedShowStatsHud),
@@ -193,6 +200,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 touchMode = touchMode,
                 nativeMultiTouch = sp.getBoolean("native_multi_touch", false),
                 fullscreenOrientation = fullscreenOrientation,
+                fingerprintConfiguredDeviceIds = fingerprintUnlockStore?.configuredDeviceIds().orEmpty(),
             )
         }
         val deviceName = customName.ifEmpty { modelName }
@@ -1264,6 +1272,114 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    fun dismissFingerprintUnlockPrompt() {
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        if (deviceId.isNotEmpty()) fingerprintUnlockStore?.setPrompted(deviceId, true)
+        _ui.update { it.copy(fingerprintUnlockPrompt = false) }
+    }
+
+    fun enableFingerprintUnlock(value: String) {
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        beginFingerprintSetup(deviceId, value)
+    }
+
+    fun beginFingerprintSetup(deviceId: String, value: String) {
+        if (deviceId.isEmpty() || value.isEmpty()) return
+        pendingUnlockDeviceId = deviceId
+        pendingUnlockPassword = value
+        _ui.update {
+            it.copy(
+                fingerprintUnlockPrompt = false,
+                fingerprintSetupRequest = it.fingerprintSetupRequest + 1L,
+            )
+        }
+    }
+
+    fun completeFingerprintSetup(biometricOk: Boolean) {
+        val store = fingerprintUnlockStore ?: return
+        val deviceId = pendingUnlockDeviceId
+        val value = pendingUnlockPassword
+        pendingUnlockDeviceId = ""
+        pendingUnlockPassword = ""
+        if (!biometricOk || deviceId.isEmpty() || value.isEmpty()) {
+            showToast(com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage).fingerprint.verifyFailed)
+            return
+        }
+        store.savePassword(deviceId, value)
+        store.setEnabled(deviceId, true)
+        store.setPrompted(deviceId, true)
+        _ui.update {
+            it.copy(
+                fingerprintUnlockEnabled = it.activeDevice?.id == deviceId || it.fingerprintUnlockEnabled,
+                fingerprintPasswordReady = it.activeDevice?.id == deviceId || it.fingerprintPasswordReady,
+                fingerprintUnlockPrompt = false,
+                fingerprintConfiguredDeviceIds = store.configuredDeviceIds(),
+            )
+        }
+        showToast(com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage).fingerprint.saved)
+        if (_ui.value.activeDevice?.id == deviceId && _ui.value.hintCode == HINT_LOCKED) {
+            biometricUnlockDevice(deviceId, value)
+        }
+    }
+
+    fun clearFingerprintUnlock(deviceId: String) {
+        val store = fingerprintUnlockStore ?: return
+        store.clearPassword(deviceId)
+        _ui.update {
+            it.copy(
+                fingerprintUnlockEnabled = if (it.activeDevice?.id == deviceId) false else it.fingerprintUnlockEnabled,
+                fingerprintPasswordReady = if (it.activeDevice?.id == deviceId) false else it.fingerprintPasswordReady,
+                fingerprintUnlockPrompt = false,
+                fingerprintConfiguredDeviceIds = store.configuredDeviceIds(),
+            )
+        }
+    }
+
+    fun completeFingerprintUnlock(biometricOk: Boolean, locked: Boolean = true) {
+        val store = fingerprintUnlockStore
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        if (store == null || !shouldEnterRemotePassword(
+                biometricOk = biometricOk,
+                hasPassword = deviceId.isNotEmpty() && store.hasPassword(deviceId),
+                locked = locked && _ui.value.hintCode == HINT_LOCKED,
+            )
+        ) {
+            autoUnlockInFlight.set(false)
+            return
+        }
+        biometricUnlockDevice(deviceId, store.getPassword(deviceId))
+    }
+
+    private fun onRemoteLocked() {
+        val store = fingerprintUnlockStore ?: return
+        val deviceId = _ui.value.activeDevice?.id.orEmpty()
+        if (deviceId.isEmpty()) return
+        val enabled = store.enabled(deviceId)
+        val hasPassword = store.hasPassword(deviceId)
+        _ui.update {
+            it.copy(
+                fingerprintUnlockEnabled = enabled,
+                fingerprintPasswordReady = hasPassword,
+                fingerprintUnlockPrompt = (enabled && !hasPassword) ||
+                    !fingerprintPromptAlreadyHandled(enabled, store.prompted(deviceId)),
+                fingerprintConfiguredDeviceIds = store.configuredDeviceIds(),
+            )
+        }
+        if (enabled && hasPassword && autoUnlockInFlight.compareAndSet(false, true)) {
+            showToast(com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage).fingerprint.prompt)
+        }
+    }
+
+    private fun biometricUnlockDevice(deviceId: String, value: String) {
+        if (deviceId != _ui.value.activeDevice?.id || value.isEmpty()) {
+            autoUnlockInFlight.set(false)
+            return
+        }
+        sendText(value)
+        tapKey(0x1C)
+        autoUnlockInFlight.set(false)
+    }
+
     fun sendKey(scan: Int, down: Boolean) {
         RcNative.nativeSendKey(scan, down)
     }
@@ -1553,6 +1669,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onHint(code: Int, message: String) {
+        if (code == HINT_LOCKED) onRemoteLocked()
         _ui.update { st ->
             val cleared = code != HINT_NO_DISPLAY
             val next = st.copy(

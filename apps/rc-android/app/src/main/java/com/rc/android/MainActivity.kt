@@ -16,13 +16,16 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.EditText
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalAnimationApi
@@ -51,7 +54,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.Lifecycle
@@ -69,6 +76,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -96,13 +104,26 @@ import com.rc.android.ui.SettingsScreen
 import com.rc.android.ui.liquidPress
 import com.rc.android.ui.resolveRcStrings
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val vm: RcViewModel by viewModels()
     private val gameMouse by lazy { GameMouseCapture(vm) }
     private var localEscapeDownTime = -1L
     private var lostWindowFocus = false
+    private var biometricSavesPassword = false
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val fingerprintCallback = object : BiometricPrompt.AuthenticationCallback() {
+        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+            if (biometricSavesPassword) vm.completeFingerprintSetup(biometricOk = true)
+            else vm.completeFingerprintUnlock(biometricOk = true)
+        }
+
+        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+            if (biometricSavesPassword) vm.completeFingerprintSetup(biometricOk = false)
+            else vm.completeFingerprintUnlock(biometricOk = false)
+        }
+    }
 
     @OptIn(ExperimentalAnimationApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -138,6 +159,7 @@ class MainActivity : ComponentActivity() {
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
             var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
+            var fingerprintPasswordDraft by remember { mutableStateOf("") }
             val config = LocalConfiguration.current
             val systemDark = isSystemInDarkTheme()
             val isDark = when (state.themeMode) {
@@ -146,6 +168,16 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.System -> systemDark
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
+            LaunchedEffect(state.fingerprintSetupRequest) {
+                if (state.fingerprintSetupRequest > 0L) showFingerprintPrompt(strings.fingerprint.savePrompt, savesPassword = true)
+            }
+            LaunchedEffect(state.hintCode, state.activeDevice?.id, state.fingerprintUnlockEnabled, state.fingerprintPasswordReady) {
+                if (state.hintCode == com.rc.android.model.HINT_LOCKED &&
+                    state.fingerprintUnlockEnabled && state.fingerprintPasswordReady
+                ) {
+                    showFingerprintPrompt(strings.fingerprint.prompt)
+                }
+            }
             LaunchedEffect(Unit) {
                 postUpdateNotes = ReleaseNotesStore.pendingOnLaunch(
                     context = this@MainActivity,
@@ -369,6 +401,9 @@ class MainActivity : ComponentActivity() {
                                         vm.retryDevice(it.id)
                                         vm.showToast(strings.toastRechecking)
                                     },
+                                    onSetDeviceUnlockPassword = { dev, value -> vm.beginFingerprintSetup(dev.id, value) },
+                                    onClearDeviceUnlockPassword = { dev -> vm.clearFingerprintUnlock(dev.id) },
+                                    fingerprintConfiguredDeviceIds = state.fingerprintConfiguredDeviceIds,
                                 )
                                 settingsTransition.AnimatedVisibility(
                                     visible = { it },
@@ -616,6 +651,46 @@ class MainActivity : ComponentActivity() {
                         },
                     )
 
+                    if (state.fingerprintUnlockPrompt && state.layer != AppLayer.Devices) {
+                        AlertDialog(
+                            onDismissRequest = {
+                                fingerprintPasswordDraft = ""
+                                vm.dismissFingerprintUnlockPrompt()
+                            },
+                            title = { Text(strings.fingerprint.unlockTitle) },
+                            text = {
+                                androidx.compose.foundation.layout.Column {
+                                    Text(strings.fingerprint.unlockMessage)
+                                    TextField(
+                                        value = fingerprintPasswordDraft,
+                                        onValueChange = { fingerprintPasswordDraft = it },
+                                        label = { Text(strings.fingerprint.passwordHint) },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    enabled = fingerprintPasswordDraft.isNotEmpty(),
+                                    onClick = {
+                                        val value = fingerprintPasswordDraft
+                                        fingerprintPasswordDraft = ""
+                                        vm.enableFingerprintUnlock(value)
+                                    },
+                                ) { Text(strings.fingerprint.enable) }
+                            },
+                            dismissButton = {
+                                OutlinedButton(
+                                    onClick = {
+                                        fingerprintPasswordDraft = ""
+                                        vm.dismissFingerprintUnlockPrompt()
+                                    },
+                                ) { Text(strings.fingerprint.skip) }
+                            },
+                        )
+                    }
+
                     // Floating Liquid Glass Toast
                     AnimatedVisibility(
                         visible = state.toastMessage != null,
@@ -665,6 +740,27 @@ class MainActivity : ComponentActivity() {
         ThemeMode.Light -> false
         ThemeMode.Dark -> true
         ThemeMode.System -> isNightMode()
+    }
+
+    private fun showFingerprintPrompt(subtitle: String, savesPassword: Boolean = false) {
+        val canAuthenticate = BiometricManager.from(this).canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG,
+        )
+        if (canAuthenticate != BiometricManager.BIOMETRIC_SUCCESS) {
+            vm.showToast(resolveRcStrings(vm.ui.value.appLanguage).fingerprint.unavailable)
+            if (savesPassword) vm.completeFingerprintSetup(biometricOk = false)
+            else vm.completeFingerprintUnlock(biometricOk = false)
+            return
+        }
+        biometricSavesPassword = savesPassword
+        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), fingerprintCallback)
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(resolveRcStrings(vm.ui.value.appLanguage).fingerprint.unlockTitle)
+            .setSubtitle(subtitle)
+            .setNegativeButtonText(getString(android.R.string.cancel))
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+        prompt.authenticate(info)
     }
 
     override fun onResume() {
